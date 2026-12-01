@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-01
+
 ### Added
 
 - HMI `frame` widget (#19): `{type: 'frame', visu: 'Visu_SpeedTrend', params: {...}}` shows a
