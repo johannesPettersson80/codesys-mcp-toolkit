@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ATTACH_BUTTON_NAME, ATTACH_ICON, attachIcon, defaultScriptCommandsDir, installAttachButton } from "../src/bridge/attach-button.js";
+import { ATTACH_BUTTON_NAME, ATTACH_ICON, ATTACH_LAUNCHER, attachIcon, defaultScriptCommandsDir, installAttachButton } from "../src/bridge/attach-button.js";
 import { tempDir } from "./helpers.js";
 
 const SCRIPT = "C:\\PLC\\attach\\scripts\\start_attach.py";
@@ -17,8 +17,13 @@ describe("attach toolbar button (Script Commands)", () => {
     const dir = join(tempDir("cmcp-btn-"), "Script Commands");
     const r = installAttachButton(dir, SCRIPT);
     expect(r).toMatchObject({ changed: true, commands: 1 });
-    expect(read(dir)).toEqual([{ Name: ATTACH_BUTTON_NAME, Desc: expect.any(String), Icon: ATTACH_ICON, Path: SCRIPT }]);
+    // CODESYS refuses an absolute Path: the command runs a launcher next to config.json.
+    expect(read(dir)).toEqual([{ Name: ATTACH_BUTTON_NAME, Desc: expect.any(String), Icon: ATTACH_ICON, Path: ATTACH_LAUNCHER }]);
     expect(existsSync(join(dir, ATTACH_ICON))).toBe(true);
+    const launcher = readFileSync(join(dir, ATTACH_LAUNCHER), "utf8");
+    expect(launcher).toContain(`_p = r"${SCRIPT}"`);
+    expect(launcher).toMatch(/exec\(compile\(_src, _p, "exec"\)/);
+    expect(/^[\x00-\x7f]*$/.test(launcher)).toBe(true);
   });
 
   it("keeps the user's own commands and replaces only its own, once", () => {
@@ -26,7 +31,7 @@ describe("attach toolbar button (Script Commands)", () => {
     const mine = { Name: "Export", Desc: "mine", Icon: "export.ico", Path: "export.py" };
     writeFileSync(join(dir, "config.json"), `\uFEFF${JSON.stringify([mine, { Name: ATTACH_BUTTON_NAME, Icon: "x.ico", Path: "old.py" }])}`);
     installAttachButton(dir, SCRIPT);
-    expect(read(dir)).toEqual([mine, expect.objectContaining({ Name: ATTACH_BUTTON_NAME, Path: SCRIPT })]);
+    expect(read(dir)).toEqual([mine, expect.objectContaining({ Name: ATTACH_BUTTON_NAME, Path: ATTACH_LAUNCHER })]);
     expect(installAttachButton(dir, SCRIPT).changed).toBe(false);
   });
 

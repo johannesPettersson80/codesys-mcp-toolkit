@@ -502,8 +502,9 @@ nothing.
 
 To make step 2 one click, add `--attach-button`. The server then adds a
 command "CODESYS MCP: attach" to CODESYS's Script Commands
-(`%LOCALAPPDATA%\CODESYS\Script Commands\config.json`, with its icon next to
-it; commands already there are kept). CODESYS reads that file when it starts,
+(`%LOCALAPPDATA%\CODESYS\Script Commands\config.json`, with its icon and a
+small launcher script next to it, since CODESYS only runs command scripts from
+that folder; commands already there are kept). CODESYS reads that file when it starts,
 so restart it once, then put the command on a toolbar: **Tools > Customize >
 Toolbars**, category **ScriptEngine Commands**. For Machine Expert, or another
 folder, pass `--attach-button-dir "<folder>"`, for example

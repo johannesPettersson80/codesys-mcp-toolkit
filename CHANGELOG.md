@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--attach-button` (#17): with `--attach`, the server adds "CODESYS MCP: attach" to CODESYS's
   Script Commands (`%LOCALAPPDATA%\CODESYS\Script Commands\config.json`, keeping commands
   already there), so `start_attach.py` runs from a toolbar button. `--attach-button-dir` picks
-  another folder, such as Machine Expert's `LogicBuilder\Script Commands`.
+  another folder, such as Machine Expert's `LogicBuilder\Script Commands`. The command runs a
+  launcher next to `config.json` (CODESYS refuses absolute script paths there). Checked in
+  CODESYS V3.5 SP21: the command, run in a window, attached the toolkit.
 
 ### Fixed
 
