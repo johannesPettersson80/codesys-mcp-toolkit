@@ -10,14 +10,18 @@ import { iconPicture, type IconName } from "./icons.js";
 import { ALARM_COUNTERS, buttonIcon, buttonKind, buttonLayout, canvasOf, isTag, lineLayout, machineStates, modeIcon, modeValues, pageIcon, stateButtonFit, stateTextSize, tileBox, type ButtonKind } from "./render.js";
 import { routed, itemKey, instrumentTap, labelSpots, lineEnds, nearestOnLine, PUMP_CASING, tankReading, drawOrder, type LabelSpot } from "./route.js";
 import type { Faceplate, ProcessItem, Screen, Tone, Widget } from "./spec.js";
-import { hasDock, screenVariables, USER_GROUPS } from "./spec.js";
+import { hasDock, screenVariables, showsLogin, USER_GROUPS } from "./spec.js";
 import { BUILTIN_SYMBOLS, findPictogram, findSymbol, INSTRUMENT_SYMBOLS, pictogramSize, symbolPicture, symbolSize, type SymbolColors, type SymbolLib } from "./symbols.js";
 import { CJK_FONT, CJK_MIN, hasCjk, uiWords, PT, softOf, SPACE, textLen, textOn, textWidth, themeFor, TYPE, type ThemeName } from "./theme.js";
 import { nameParts, textKey, placeTexts, READING, readingSpot, SIGN, tapY, type PlacedLabel } from "./labels.js";
 
 type Argb = number;
 export interface NativeElement {
-  kind: "rect" | "round" | "circle" | "switcher" | "image" | "complex";
+  kind: "rect" | "round" | "circle" | "switcher" | "image" | "complex" | "frame";
+  /** frame: the user's own visualization it shows (never changed by the export). */
+  visu?: string;
+  /** frame: values for that visualization's interface. */
+  params?: Record<string, string>;
   /** complex: CODESYS's element type, e.g. VisuFbElemMeter180 (made through the visual editor, so only with CODESYS's window). */
   type_name?: string;
   /** complex: properties in the order to set them. */
@@ -473,8 +477,10 @@ export function nativePlan(screen: Screen, pages: { name: string; title: string 
   els.push(text(left, ty, titleW, 26 * k, screen.title, F.title, p.text));
   if (screen.subtitle) els.push(text(left, ty + 24 * k, titleW, 18 * k, screen.subtitle, F.small, p.muted));
   let fx = left + titleW + 20 * k;
+  // Login only where the screen wants it (screen.login); without it no access rights either.
+  const login = showsLogin(screen);
   // Info fields that don't fit before the alarm counters and Login are left out (the browser wraps them away).
-  const infoEnd = cv.w - cv.pad - 96 * k - 8 * k - 3 * 50 * k - 16 * k;
+  const infoEnd = cv.w - cv.pad - (login ? 96 * k + 8 * k : 0) - 3 * 50 * k - 16 * k;
   for (const f of screen.info ?? []) {
     // A value with neither decimals nor a unit is shown as it is, as in the browser: a STRING
     // (the batch step's name) would read 0 through a REAL.
@@ -491,8 +497,11 @@ export function nativePlan(screen: Screen, pages: { name: string; title: string 
   // CODESYS doesn't look up texts set by script in the GlobalTextList, so nothing changed.
   void languages;
   const bh = 34 * k, by = cv.bar / 2 - bh / 2;
-  let rx = cv.w - cv.pad - 96 * k;
-  button(els, rx, by, 96 * k, bh, UI.login, "neutral", "login", { login: true });
+  let rx = cv.w - cv.pad;
+  if (login) {
+    rx -= 96 * k;
+    button(els, rx, by, 96 * k, bh, UI.login, "neutral", "login", { login: true });
+  } else rx += 8 * k; // the counters' gap to Login isn't needed
   const sevOf = new Map<string, string>(Object.entries(severities));
   for (const w of screen.widgets) if (w.type === "alarms") for (const a of w.items) sevOf.set(a.active, a.severity);
   const alarmVars = [...new Set([...Object.keys(alarmIndex ?? {}), ...sevOf.keys()])];
@@ -565,7 +574,7 @@ export function nativePlan(screen: Screen, pages: { name: string; title: string 
     const box = { x: b.x + 16 * k, y: b.y + 14 * k + (head ? 30 * k : 0), w: b.w - 32 * k, h: b.h - 28 * k - (head ? 30 * k : 0) };
     widget(wg, box);
     // Access rights go on every element of the tile: operating ones turn inoperative, or all hide.
-    if (wg.access) {
+    if (wg.access && login) {
       const rights = accessRights(wg.access.min, wg.access.below);
       for (let n2 = first; n2 < els.length; n2++) els[n2] = { ...els[n2]!, access: rights };
     }
@@ -878,6 +887,10 @@ export function nativePlan(screen: Screen, pages: { name: string; title: string 
       }
       case "text":
         els.push(text(box.x, box.y, box.w, box.h, w.text, F.body, p.text2, "LEFT", { valign: "TOP", linebreak: true }));
+        break;
+      case "frame":
+        // CODESYS's Frame element showing the user's own visualization; the export never touches that one.
+        els.push({ kind: "frame", x: r(box.x), y: r(box.y), w: r(box.w), h: r(box.h), visu: w.visu, ...(w.params && Object.keys(w.params).length ? { params: w.params } : {}) });
         break;
       case "recipe": {
         const prg = `PRG_Recipe_${w.recipe}`;

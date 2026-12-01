@@ -82,6 +82,46 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     expect(key, params).toBeTruthy();
     await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key, variable: "Application.GVL_IO.wReg0" }] });
     await ok("configure_task", { name: "MainTask", add_calls: [] });
+    // Issue #16 follow-up: array bounds from constants, an event task, a struct member mapped to I/O.
+    await ok("create_object", { kind: "gvl", name: "GVL_X", declaration: "VAR_GLOBAL CONSTANT\n    c_iMax : INT := 4;\nEND_VAR\nVAR_GLOBAL\n    xTrigger : BOOL;\nEND_VAR" });
+    await ok("create_object", {
+      kind: "function_block",
+      name: "FB_C",
+      declaration: "FUNCTION_BLOCK FB_C\nVAR CONSTANT\n    c_iLen : INT := 3;\nEND_VAR\nVAR\n    aBuf : ARRAY[0..c_iLen - 1] OF INT;\n    aG : ARRAY[0..GVL_X.c_iMax - 1] OF INT;\nEND_VAR",
+      implementation: "aBuf[0] := c_iLen;\naG[0] := GVL_X.c_iMax;",
+    });
+    await ok("create_object", { kind: "dut", name: "ST_Meas", declaration: "TYPE ST_Meas :\nSTRUCT\n    wConf : WORD;\n    wRaw : WORD;\nEND_STRUCT\nEND_TYPE" });
+    await ok("write_object", { path: "GVL_IO", declaration: "VAR_GLOBAL\n    wReg0 : WORD;\n    wReg1 : WORD;\n    aMeas : ARRAY[0..1] OF ST_Meas;\nEND_VAR" });
+    await ok("create_object", { kind: "program", name: "PRG_Ev", declaration: "PROGRAM PRG_Ev\nVAR\n    fbC : FB_C;\n    n : INT;\nEND_VAR", implementation: "fbC();\nn := n + 1;\nGVL_IO.aMeas[1].wConf := GVL_IO.aMeas[0].wConf;" });
+    await ok("configure_task", { name: "EventTask", create: true, kind: "event", event: "GVL_X.xTrigger", priority: 5, add_calls: ["PRG_Ev"] });
+    const p2 = await ok("device_parameters", { device: `/PLCWinNT/${eth}/MB_Server`, channels: true, depth: 1 });
+    const key1 = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[1\]/m.exec(p2)?.[1];
+    expect(key1, p2).toBeTruthy();
+    await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key1, variable: "Application.GVL_IO.aMeas[0].wConf" }] });
+    await builds();
+  }, LONG);
+
+  it("renames a constant in array bounds, which the cross-references leave out (#16, 6)", async () => {
+    await ok("find_references", { name: "c_iMax" }); // in the log: the bounds aren't listed
+    await ok("rename_symbol", { kind: "variable", owner: "GVL_X", name: "c_iMax", newName: "c_iMaxItems" });
+    await ok("rename_symbol", { kind: "variable", owner: "FB_C", name: "c_iLen", newName: "c_iLength" });
+    const fbC = await text("FB_C");
+    expect(fbC).toMatch(/aBuf : ARRAY\[0\.\.c_iLength - 1\] OF INT;/);
+    expect(fbC).toMatch(/aG : ARRAY\[0\.\.GVL_X\.c_iMaxItems - 1\] OF INT;/);
+    await builds();
+  }, LONG);
+
+  it("updates the event task triggered by a renamed variable (#16, 7)", async () => {
+    const r = await ok("rename_symbol", { kind: "variable", owner: "GVL_X", name: "xTrigger", newName: "xStartEvent" });
+    expect(r).toMatch(/Task event updated: EventTask \(GVL_X\.xTrigger -> GVL_X\.xStartEvent\)/);
+    expect(await ok("list_tasks")).toMatch(/event GVL_X\.xStartEvent/);
+    await builds();
+  }, LONG);
+
+  it("remaps a channel mapped to a member of a struct array when the member is renamed (#16, 8)", async () => {
+    const r = await ok("rename_symbol", { kind: "variable", owner: "ST_Meas", name: "wConf", newName: "wConfidence" });
+    expect(r).toMatch(/Remapped 1 I\/O channel\(s\) on 1 device\(s\): \S+ Application\.GVL_IO\.aMeas\[0\]\.wConf -> Application\.GVL_IO\.aMeas\[0\]\.wConfidence/);
+    expect(await text("PRG_Ev")).toMatch(/GVL_IO\.aMeas\[1\]\.wConfidence := GVL_IO\.aMeas\[0\]\.wConfidence;/);
     await builds();
   }, LONG);
 

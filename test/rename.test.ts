@@ -25,8 +25,9 @@ interface Ref {
 }
 
 /** A project of objects (path -> text), cross-references by name, and I/O channels. */
-function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channels: { device: string; key: string; variable: string }[] = []) {
+function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channels: { device: string; key: string; variable: string }[] = [], tasks: { name: string; event?: string }[] = []) {
   const writes: { path: string; declaration?: string; implementation?: string }[] = [];
+  const taskChanges: { name: string; event: string }[] = [];
   const renames: { path: string; new_name: string }[] = [];
   const remaps: { from: string; to: string }[][] = [];
   const folders = new Set<string>();
@@ -75,6 +76,11 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
         }
         case "project.save":
           return {};
+        case "tasks.list":
+          return { tasks };
+        case "task.configure":
+          taskChanges.push(args as { name: string; event: string });
+          return {};
         default:
           throw new Error(`stub: no ${op}`);
       }
@@ -83,7 +89,7 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
     waitReady: async () => true,
     stop: async () => undefined,
   };
-  return { bridge, writes, renames, remaps, objects };
+  return { bridge, writes, renames, remaps, objects, taskChanges };
 }
 
 async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>) {
@@ -237,6 +243,76 @@ describe("rename_symbol", () => {
     const r = await rename(s, { kind: "variable", owner: "GVL_IO", name: "wFoo", newName: "wBar" });
     expect(r.isError).toBe(true);
     expect(r.text).toMatch(/no channel mapping matched/);
+  });
+
+  // Issue #16 follow-up (6, 7, 8): what CODESYS's cross-references leave out or report without a location.
+  it("renames a constant in array and STRING bounds, which the cross-references leave out", async () => {
+    const s = stub(
+      {
+        GVL_X: { kind: "gvl", declaration: "VAR_GLOBAL CONSTANT\n    c_iMax : INT := 4;\nEND_VAR" },
+        FB_C: { kind: "pou", declaration: "FUNCTION_BLOCK FB_C\nVAR CONSTANT\n    c_iLen : INT := 3;\nEND_VAR\nVAR\n    aBuf : ARRAY[0..c_iLen - 1] OF INT;\n    aG : ARRAY[0..GVL_X.c_iMax - 1] OF INT; // c_iMax\n    s : STRING(GVL_X.c_iMax);\nEND_VAR", implementation: "aG[0] := GVL_X.c_iMax;" },
+        FB_D: { kind: "pou", declaration: "FUNCTION_BLOCK FB_D\nVAR\n    c_iMax : INT;\n    a : ARRAY[0..c_iMax] OF INT;\nEND_VAR", implementation: "" },
+      },
+      { "variable:c_imax": [{ access: "Declaration", pou: "GVL_X", location: "Line 2", text: "c_iMax (Declaration)" }, ref("FB_C", 1, 16, "Impl")] },
+    );
+    const r = await rename(s, { kind: "variable", owner: "GVL_X", name: "c_iMax", newName: "c_iMaxItems" });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects.FB_C!.declaration).toContain("aG : ARRAY[0..GVL_X.c_iMaxItems - 1] OF INT; // c_iMax");
+    expect(s.objects.FB_C!.declaration).toContain("s : STRING(GVL_X.c_iMaxItems);");
+    expect(s.objects.FB_C!.implementation).toBe("aG[0] := GVL_X.c_iMaxItems;");
+    // FB_D's own c_iMax is another variable.
+    expect(s.objects.FB_D!.declaration).toContain("a : ARRAY[0..c_iMax] OF INT;");
+    const t = stub(
+      { FB_C: { kind: "pou", declaration: "FUNCTION_BLOCK FB_C\nVAR CONSTANT\n    c_iLen : INT := 3;\nEND_VAR\nVAR\n    aBuf : ARRAY[0..c_iLen - 1] OF INT;\nEND_VAR", implementation: "aBuf[0] := c_iLen;" } },
+      { "variable:c_ilen": [ref("FB_C", 3, 5, "Decl"), ref("FB_C", 1, 12, "Impl")] },
+    );
+    expect((await rename(t, { kind: "variable", owner: "FB_C", name: "c_iLen", newName: "c_iLength" })).isError).toBe(false);
+    expect(t.objects.FB_C!.declaration).toContain("aBuf : ARRAY[0..c_iLength - 1] OF INT;");
+  });
+
+  it("updates an event task triggered by the renamed variable", async () => {
+    const s = stub(
+      { GVL_X: { kind: "gvl", declaration: "VAR_GLOBAL\n    xTrigger : BOOL;\nEND_VAR" } },
+      { "variable:xtrigger": [{ access: "Declaration", pou: "GVL_X", location: "Line 2", text: "xTrigger (Declaration)" }, { access: "Read", pou: "__Event__Function__EventTask", location: "", text: "GVL_X.xTrigger (Read)" }] },
+      [],
+      [{ name: "MainTask" }, { name: "EventTask", event: "GVL_X.xTrigger" }, { name: "Other", event: "GVL_Y.xTrigger" }],
+    );
+    const r = await rename(s, { kind: "variable", owner: "GVL_X", name: "xTrigger", newName: "xStartEvent" });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.taskChanges).toEqual([{ name: "EventTask", event: "GVL_X.xStartEvent", save: false }]);
+    expect(r.text).toMatch(/Task event updated: EventTask \(GVL_X\.xTrigger -> GVL_X\.xStartEvent\)/);
+  });
+
+  it("remaps a renamed struct member and a member of a nested FB instance from the mapped paths", async () => {
+    const io = (text: string): Ref => ({ access: "Read", pou: "IoConfig__ErrorPou", location: "", text: `${text} (Read)` });
+    const s = stub(
+      {
+        ST_Meas: { kind: "dut", declaration: "TYPE ST_Meas :\nSTRUCT\n    wConf : WORD;\nEND_STRUCT\nEND_TYPE" },
+        ST_Other: { kind: "dut", declaration: "TYPE ST_Other :\nSTRUCT\n    wConf : WORD;\nEND_STRUCT\nEND_TYPE" },
+        GVL_IO: { kind: "gvl", declaration: "VAR_GLOBAL\n    aMeas : ARRAY[0..1] OF ST_Meas;\n    stO : ST_Other;\nEND_VAR" },
+      },
+      { "variable:wconf": [ref("ST_Meas", 3, 5, "Decl"), ref("ST_Other", 3, 5, "Decl"), io("GVL_IO.aMeas[0].wConf"), io("GVL_IO.stO.wConf")] },
+      [
+        { device: "PLC/MB", key: "Registers[1]", variable: "Application.GVL_IO.aMeas[0].wConf" },
+        { device: "PLC/MB", key: "Registers[2]", variable: "Application.GVL_IO.stO.wConf" },
+      ],
+    );
+    const r = await rename(s, { kind: "variable", owner: "ST_Meas", name: "wConf", newName: "wConfidence" });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.remaps[0]).toEqual([{ from: "Application.GVL_IO.aMeas[0].wConf", to: "Application.GVL_IO.aMeas[0].wConfidence" }]);
+    expect(r.text).toMatch(/Remapped 1 I\/O channel/);
+    const n = stub(
+      {
+        FB_Inner: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Inner\nVAR_OUTPUT\n    iX : INT;\nEND_VAR", implementation: "" },
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    fbInner : FB_Inner;\nEND_VAR", implementation: "fbInner();" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbA : FB_A;\nEND_VAR", implementation: "fbA();" },
+      },
+      { "variable:ix": [ref("FB_Inner", 3, 5, "Decl"), io("PLC_PRG.fbA.fbInner.iX")] },
+      [{ device: "PLC/MB", key: "Registers[0]", variable: "Application.PLC_PRG.fbA.fbInner.iX" }],
+    );
+    const rn = await rename(n, { kind: "variable", owner: "FB_Inner", name: "iX", newName: "iCount" });
+    expect(rn.isError, rn.text).toBe(false);
+    expect(n.remaps[0]).toEqual([{ from: "Application.PLC_PRG.fbA.fbInner.iX", to: "Application.PLC_PRG.fbA.fbInner.iCount" }]);
   });
 
   it("renames a POU in a folder", async () => {

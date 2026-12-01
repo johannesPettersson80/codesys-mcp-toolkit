@@ -19,7 +19,7 @@ import { canvasOf, cardWarnings, tileBox } from "./render.js";
 import { textWarnings } from "./labels.js";
 import { connectionWarnings, overlapWarnings, resolveTagRefs } from "./route.js";
 import { TEMPLATES } from "./templates.js";
-import { allAlarms, layoutProblems, screenSchema, screenTexts, screenVariables, translateScreen } from "./spec.js";
+import { allAlarms, generatedVisu, layoutProblems, screenSchema, screenTexts, screenVariables, showsLogin, translateScreen } from "./spec.js";
 
 const text = (t: string, isError = false): ActionResult => ({ content: [{ type: "text", text: t }], ...(isError ? { isError } : {}) });
 
@@ -33,7 +33,8 @@ Widgets: state (a unit's state on a card: icon in a ring, a thin line in the sta
 Connect pipes to ports, never by guessing points: {type: 'pipe', from: 'T-101.right', to: 'P-101.in', flow: 'PLC_PRG.xRun'}. The toolkit routes it with right angles and it meets the symbols exactly. A symbol's name is its id, or its label. Ports: tank top, bottom, left, right, left-high, right-high; pump and fan in (left), out (right), top, bottom; valve in, out (left/right, or bottom/top when vertical: true); junction c (for tees). A pipe end can also be a point [x, y] at the diagram's edge. via: [[x, y]] makes it pass points. For straight runs give connected symbols the same y (or x): a tank's left and right ports sit 85 % down its height (y + 0.85 h), left-high and right-high 15 % down, top and bottom at its centre x. A valve on a vertical pipe is vertical: true, with in at the bottom and out at the top (for a line running down, connect the upper pipe to out). Pipes go round equipment they aren't connected to, and hmi_save_screen names a pipe that can't. A mixer is seated on the tank under it by itself (its motor on the top, the agitator inside): give it the tank's centre x.
 Variables are full instance paths: 'PLC_PRG.fbPump.xRunning', 'GVL.rLevel'. bands colour a value by range: [{from: 0, tone: 'accent'}, {from: 90, tone: 'alarm'}]. Tones: accent, ok, warn, alarm, neutral.
 Look: a calm, flat design system shared by the browser and CODESYS: colour means state (running, warning, alarm, manual) or what the operator can act on, never decoration. theme 'light' (default), 'dark' or 'contrast' (black and white, strong colours: bright light, poor eyesight), the same on every page; accent: '#e30613' puts the company colour on the current page, set-points and primary buttons (text on it turns black or white to stay readable). Every card can have an icon before its title (icon: 'temperature', 'pressure', 'flow', 'level', 'speed', 'power', 'energy', 'time', 'count', 'pump', 'valve', 'heater', 'tank', 'machine', 'alarm', 'info', 'settings', 'recipe', 'trend', ...); titles in sentence case (cards show them in small capitals). The top bar shows the screen's title and info: up to 4 fields such as {label: 'Order', text: '4711'} or {label: 'Produced', value: 'PLC_PRG.rLitres', unit: 'l'}. With more than one page a navigation rail on the left links them, each with the page's icon (screen icon: 'home', 'process', 'trend', 'alarm', 'recipe', 'settings'). Equipment state is three separate things, each with its own sign (never a coloured or grey-filled symbol, never words): the run state before the name (▶ running, ■ stopped; driven equipment: running on pumps and fans, on on symbols and stations), a valve's position as its fill (closed filled, open hollow, as on a P&ID), the mode after the name (manual: a hand in Manual, nothing in Auto) and the condition at the symbol's corner (warning: an amber triangle, fault: a red alarm circle, which wins; nothing when OK). A switch is an instrument with on (TRUE when tripped: xPressureLow, not xPressureOk): its bubble stays white and gets the same badge, red with tone: 'alarm', else amber. Station tiles use the same signs and turn their top edge amber or red for a warning or alarm. A value that belongs to the equipment (a control valve's opening, a pump's speed) goes on it as value/unit/decimals, shown under its name, not as a separate sensor. Pipes with flow turn darker; nothing moves.
-access: {min: 'Maintenance'} on a tile lets only that group and up operate it in CODESYS (after Login; lower groups and nobody logged in see it greyed out, or not at all with below: 'hide'). Groups: Operator, Maintenance, Admin.
+access: {min: 'Maintenance'} on a tile lets only that group and up operate it in CODESYS (after Login; lower groups and nobody logged in see it greyed out, or not at all with below: 'hide'). Groups: Operator, Maintenance, Admin. A machine without visualization user management: login: false on the screen (no Login button, no user groups, access ignored); login: 'auto' shows Login only on pages with an access tile.
+Hand-made parts in CODESYS (a trend or table element, your own faceplate or page): {type: 'frame', at, title, visu: 'Visu_SpeedTrend', params: {inst: 'PLC_PRG.fbAxis1'}} shows that visualization in a CODESYS Frame on the card. The export never changes or deletes it (it creates it empty once if it's missing); the browser shows a placeholder.
 Make the diagram a process: every piece of equipment on a pipe (in and out), tanks fed and emptied, a heat exchanger with both circuits (product in/out, heating medium top/bottom), instruments on the line or vessel they measure ({type: 'instrument', tag: 'PSL-201', x, y, at: 'J1.c'}: x, y place the bubble, at is the junction in the line it measures), a motor's shaft against the machine it drives, line ends at the diagram's edge with a label (Feed, Steam, To filling); hmi_save_screen lists what doesn't fit.
 For documentation, hmi_pid exports a screen's process diagram as an engineering P&ID sheet (PDF, SVG or PNG).
 Good screens: the machine's state and commands in the frame (machine), an overview with the line of stations across the top and key values (with their scale and set-point) in a row of equal cards, alarms and status below; the process diagram large on its own page; titles short; tag names on symbols (P-101, T-101).`;
@@ -275,6 +276,10 @@ Draw in the symbol's box (viewBox, default 100x100) with g, path, rect, circle, 
       const all = hmi.screens();
       const targets = name ? [hmi.screen(name)].filter((x): x is NonNullable<typeof x> => !!x) : all;
       if (!targets.length) return text(name ? `No screen named '${name}'.` : "This project has no HMI screens yet: create one with hmi_save_screen.", true);
+      // A frame shows the user's own visualization: never one the export rebuilds.
+      const names = all.map((x) => x.name);
+      const clash = all.flatMap((s) => s.widgets.flatMap((w) => (w.type === "frame" && generatedVisu(w.visu, names) ? [`${s.name}: ${w.visu}`] : [])));
+      if (clash.length) return text(`A frame must show a visualization of your own, not one the export rebuilds: ${clash.join(", ")}. Give it e.g. 'Visu_SpeedTrend'.`, true);
       const b = ctx.bridge;
       if (!(await b.waitReady(ctx.startWaitMs))) return text("CODESYS is still starting; try again shortly.", true);
       const pages = all.map((x) => ({ name: x.name, title: x.title, ...(x.icon ? { icon: x.icon } : {}) }));
@@ -334,12 +339,14 @@ Draw in the symbol's box (viewBox, default 100x100) with g, path, rect, circle, 
             warnings.push(...r.warnings.map((w) => `${d.name}: ${w}`));
             builtNames.push(d.name);
           }
-          const built = await b.call<{ name: string; elements: number; warnings: string[] }>(
+          const built = await b.call<{ name: string; elements: number; warnings: string[]; frames?: { visu: string; created: boolean }[] }>(
             "visu.build",
             { name: plan.visu, replace: true, background: plan.background, elements: plan.elements, image_pool: plan.imagePool, images, size: plan.size, save: ctx.autosave },
             { timeoutMs: 900_000 },
           );
           warnings.push(...built.warnings.map((w) => `${plan.visu}: ${w}`));
+          for (const f of built.frames ?? [])
+            notes.push(f.created ? `${plan.visu}: created an empty ${f.visu} for its frame; fill it in CODESYS, exports leave it as it is.` : `${plan.visu}: frame shows ${f.visu} (yours, left as it is).`);
           builtNames.push(`${built.name} (${built.elements} elements)`);
           first = { visu: plan.visu, w: plan.size[0], h: plan.size[1] };
           for (const task of ["VISU_TASK", "MainTask"]) {
@@ -364,12 +371,17 @@ Draw in the symbol's box (viewBox, default 100x100) with g, path, rect, circle, 
           }
         }
         // User groups for the Login button; users and passwords are the engineer's to add.
-        try {
-          await b.call("visu.users", { groups: ["Operator", "Maintenance", "Admin"], save: false }, { timeoutMs: 120_000 });
-          notes.push("User groups Operator, Maintenance and Admin; add users in the Visualization Manager (User Management) for the Login button.");
-        } catch (e) {
-          warnings.push(`user groups: ${(e as Error).message}`);
-        }
+        // None when no page has Login (screen login: false, or 'auto' without access).
+        const ignored = all.filter((s) => !showsLogin(s) && s.widgets.some((w) => w.access)).map((s) => s.name);
+        if (ignored.length) notes.push(`No Login on ${ignored.join(", ")}, so the access settings of its tiles are not applied there.`);
+        if (all.some((s) => showsLogin(s))) {
+          try {
+            await b.call("visu.users", { groups: ["Operator", "Maintenance", "Admin"], save: false }, { timeoutMs: 120_000 });
+            notes.push("User groups Operator, Maintenance and Admin; add users in the Visualization Manager (User Management) for the Login button.");
+          } catch (e) {
+            warnings.push(`user groups: ${(e as Error).message}`);
+          }
+        } else notes.push("No Login button and no visualization user management: no page has Login (screen login).");
         // Start on the first page; the clients use the panel size.
         const startPage = `Visu_${all[0]!.name}`;
         const cv = canvasOf(all[0]!);

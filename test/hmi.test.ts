@@ -576,6 +576,68 @@ describe("access rights per tile", () => {
   });
 });
 
+describe("Login button setting (issue #18)", () => {
+  const restricted = SCREEN.widgets.map((w: { type: string }, k: number) => (k === 0 ? { ...w, access: { min: "Maintenance" } } : w));
+  const loginButton = (els: NativeElement[]) => els.filter((e) => e.login);
+
+  it("keeps Login by default", () => {
+    const s = screenSchema.parse(SCREEN);
+    expect(s.login).toBe(true);
+    expect(loginButton(nativePlan(s).elements)).toHaveLength(1);
+  });
+
+  it("login: false leaves out the button and the tiles' access rights, in CODESYS and the browser", () => {
+    const s = screenSchema.parse({ ...SCREEN, login: false, widgets: restricted });
+    const plan = nativePlan(s);
+    expect(loginButton(plan.elements)).toHaveLength(0);
+    expect(plan.elements.some((e) => e.text === "Login")).toBe(false);
+    expect(plan.elements.some((e) => e.access)).toBe(false);
+    expect(renderScreen(s).html).not.toContain("t-lock");
+  });
+
+  it("login: 'auto' shows it only on a page with an access tile", () => {
+    expect(loginButton(nativePlan(screenSchema.parse({ ...SCREEN, login: "auto" })).elements)).toHaveLength(0);
+    const withAccess = nativePlan(screenSchema.parse({ ...SCREEN, login: "auto", widgets: restricted }));
+    expect(loginButton(withAccess.elements)).toHaveLength(1);
+    expect(withAccess.elements.find((e) => e.name === "Tile1")!.access).toBeDefined();
+  });
+
+  it("moves the alarm counters to the right edge when there is no Login", () => {
+    const counter = (login: boolean) => nativePlan(screenSchema.parse({ ...SCREEN, login })).elements.find((e) => e.name === "Alarms_info")!;
+    expect(counter(false).x).toBeGreaterThan(counter(true).x + 90);
+  });
+});
+
+describe("frame widget for a hand-made visualization (issue #19)", () => {
+  const FRAME = { type: "frame", title: "Speed trend", at: [7, 6, 6, 3], visu: "Visu_SpeedTrend", params: { inst: "PLC_PRG.fbAxis1" } };
+
+  it("puts a Frame element with the visualization and its parameters inside the card", () => {
+    const s = screenSchema.parse({ ...SCREEN, widgets: [...SCREEN.widgets, FRAME] });
+    expect(layoutProblems(s)).toEqual([]);
+    const plan = nativePlan(s);
+    const frame = plan.elements.find((e) => e.kind === "frame")!;
+    expect(frame).toMatchObject({ visu: "Visu_SpeedTrend", params: { inst: "PLC_PRG.fbAxis1" } });
+    const tile = plan.elements.find((e) => e.name === "Tile5")!;
+    expect(frame.x).toBeGreaterThan(tile.x);
+    expect(frame.y).toBeGreaterThan(tile.y);
+    expect(frame.x + frame.w).toBeLessThan(tile.x + tile.w);
+    expect(frame.y + frame.h).toBeLessThan(tile.y + tile.h);
+  });
+
+  it("shows a placeholder with the visualization's name in the browser", () => {
+    const html = renderScreen(screenSchema.parse({ ...SCREEN, widgets: [...SCREEN.widgets, FRAME] })).html;
+    expect(html).toMatch(/<div class="frm"[^>]*>.*<span class="frm-name">Visu_SpeedTrend<\/span>/);
+  });
+
+  it("refuses a frame on a page or dialog the export rebuilds, and a name that isn't an identifier", () => {
+    const own = screenSchema.parse({ ...SCREEN, widgets: [...SCREEN.widgets, { ...FRAME, visu: "Visu_Overview" }] });
+    expect(layoutProblems(own).join("\n")).toMatch(/Visu_Overview is a page the export rebuilds/);
+    const dlg = screenSchema.parse({ ...SCREEN, widgets: [...SCREEN.widgets, { ...FRAME, visu: "Dlg_Overview_P101" }] });
+    expect(layoutProblems(dlg).join("\n")).toMatch(/rebuilds/);
+    expect(() => screenSchema.parse({ ...SCREEN, widgets: [...SCREEN.widgets, { ...FRAME, visu: "My Trend" }] })).toThrow();
+  });
+});
+
 describe("themes, brand colour and pipe flow", () => {
   it("high contrast and a brand colour in the browser", () => {
     const contrast = renderScreen(screenSchema.parse({ ...SCREEN, theme: "contrast" }));

@@ -281,7 +281,16 @@ Users and passwords are yours to add in the Visualization Manager.
 A tile can be limited to a group and up: `access: {min: 'Maintenance'}` lets
 lower groups see it without operating it, `below: 'hide'` hides it from them.
 The rights go on CODESYS's own elements and also apply when nobody is logged
-in.
+in. A machine without visualization user management sets `login: false` on
+its screens: no Login button, no user groups and no access rights. With
+`login: 'auto'` a page gets Login only when one of its tiles has `access`.
+
+Parts you make by hand in CODESYS (a Trend or Table element, your own
+faceplate or page) go in a `frame` card: `{type: 'frame', visu:
+'Visu_SpeedTrend', params: {inst: 'PLC_PRG.fbAxis1'}}` shows that
+visualization in a CODESYS Frame element. The export rebuilds its own pages
+but never changes or deletes yours; if it doesn't exist yet, the export
+creates it empty once for you to fill. The browser HMI shows a placeholder.
 
 The alarms are CODESYS's own, not a copy in the HMI: an alarm group with its
 observations, classes and messages, which CODESYS's alarm manager evaluates in
@@ -418,6 +427,8 @@ itself.
 | `--no-viewer` | Don't serve the browser workspace |
 | `--no-shared` | Run CODESYS in this process instead of the shared session |
 | `--attach <dir>` | Experimental: work in a CODESYS / Machine Expert window you already have open, instead of starting one. See [Working in an open window](#work-in-a-window-you-already-have-open-experimental) |
+| `--attach-button` | With `--attach`: add a toolbar button that runs `start_attach.py` (CODESYS's Script Commands, in `%LOCALAPPDATA%\CODESYS\Script Commands`) |
+| `--attach-button-dir <dir>` | The Script Commands folder for that button instead, e.g. Machine Expert's `LogicBuilder\Script Commands` |
 | `--show-window` | Start CODESYS with its window instead of headless. See [Watch it in the CODESYS window](#watch-it-in-the-codesys-window) |
 
 ### Watch it in the CODESYS window
@@ -488,6 +499,16 @@ nothing.
    already open just reuses it.
 4. To stop, create an empty file `stop.flag` in the attach folder (or close the
    window).
+
+To make step 2 one click, add `--attach-button`. The server then adds a
+command "CODESYS MCP: attach" to CODESYS's Script Commands
+(`%LOCALAPPDATA%\CODESYS\Script Commands\config.json`, with its icon next to
+it; commands already there are kept). CODESYS reads that file when it starts,
+so restart it once, then put the command on a toolbar: **Tools > Customize >
+Toolbars**, category **ScriptEngine Commands**. For Machine Expert, or another
+folder, pass `--attach-button-dir "<folder>"`, for example
+`...\EcoStruxure Machine Expert\V2.3\LogicBuilder\Script Commands` (writing
+under Program Files needs the rights to do so).
 
 The window is busy only while a request runs, for example during `compile`.
 Your own unsaved edits are saved with the next change Claude makes

@@ -200,11 +200,72 @@ export function useContext(text: string, line: number, col: number | undefined, 
   return { how: "plain" };
 }
 
-/** The type a declaration text gives a variable ('fbA : FB_A;', 'a, fbA : Lib.FB_A := ...'), its last name part, lower case. */
+/** The type a declaration text gives a variable ('fbA : FB_A;', 'a, fbA : Lib.FB_A := ...', 'afb : ARRAY[0..2] OF FB_A'), its last name part, lower case. */
 export function declaredType(declaration: string, variable: string): string | undefined {
-  const re = new RegExp(`(?<![A-Za-z0-9_.])${variable}\\s*(?:,\\s*${IDENT}\\s*)*:\\s*(?:(?:POINTER|REFERENCE)\\s+TO\\s+)?(${IDENT}(?:\\.${IDENT})*)`, "i");
+  const re = new RegExp(`(?<![A-Za-z0-9_.])${variable}\\s*(?:,\\s*${IDENT}\\s*)*:\\s*(?:ARRAY\\s*\\[[^\\]]*\\]\\s*OF\\s+)?(?:(?:POINTER|REFERENCE)\\s+TO\\s+)?(${IDENT}(?:\\.${IDENT})*)`, "i");
   const m = re.exec(declaration.replace(/\(\*[\s\S]*?\*\)|\/\/[^\n]*/g, " "));
   return m ? m[1]!.split(".").pop()!.toLowerCase() : undefined;
+}
+
+/** The text with comments blanked out (same length and line breaks), so offsets stay valid. */
+function blankComments(text: string): string {
+  return text.replace(/\(\*[\s\S]*?\*\)|\/\/[^\r\n]*/g, (c) => c.replace(/[^\r\n]/g, " "));
+}
+
+/** Whether the variable declared on `line` (1-based) of a declaration is in a CONSTANT section. */
+export function isConstantAt(declaration: string, line: number): boolean {
+  const lines = blankComments(declaration).split(/\r?\n/).slice(0, line);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\s*(VAR\w*)\b(.*)$/i.exec(lines[i]!);
+    if (m && !/^END_VAR$/i.test(m[1]!)) return /\bCONSTANT\b/i.test(m[2]!);
+  }
+  return false;
+}
+
+/**
+ * Uses of a constant in the bounds of a declaration's types (`ARRAY[0..c_iMax - 1]`,
+ * `STRING(c_iLen)`), which CODESYS's cross-references leave out. `qualifier` (a GVL's name)
+ * matches `GVL_X.c_iMax`; `bare` also matches `c_iMax` alone. Spots point at the name itself.
+ */
+export function boundUses(declaration: string, name: string, opts: { qualifier?: string; bare: boolean }): { line: number; col: number }[] {
+  const text = blankComments(declaration);
+  const out: { line: number; col: number }[] = [];
+  const at = (offset: number) => {
+    const before = text.slice(0, offset);
+    const line = before.split(/\r?\n/).length;
+    return { line, col: offset - (before.lastIndexOf("\n") + 1) + 1 };
+  };
+  const spans = /ARRAY\s*\[([^\]]*)\]|W?STRING\s*[([]([^)\]]*)[)\]]/gi;
+  for (let s = spans.exec(text); s; s = spans.exec(text)) {
+    const inner = s[1] ?? s[2] ?? "";
+    const start = s.index + s[0].indexOf(inner);
+    const re = word(name);
+    for (let m = re.exec(inner); m; m = re.exec(inner)) {
+      const lead = inner.slice(0, m.index);
+      const q = /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/.exec(lead);
+      // A single dot before it is a member access (arr[i].x); '..' is the range.
+      if (q ? !!opts.qualifier && q[1]!.toLowerCase() === opts.qualifier.toLowerCase() : opts.bare && !/(^|[^.])\.\s*$/.test(lead)) out.push(at(start + m.index));
+    }
+  }
+  return out;
+}
+
+/** 'GVL_IO.aMeas[0].wConf' -> ['GVL_IO', 'aMeas', 'wConf'] (indexes dropped). */
+export function memberChain(text: string): string[] {
+  return text.replace(/\[[^\]]*\]/g, "").split(".").map((s) => s.trim()).filter(Boolean);
+}
+
+/** A task's event with a renamed variable (`GVL_X.xTrigger`) or a renamed GVL/program (`GVL_X.`); undefined when it doesn't name it. */
+export function renamedEvent(event: string, kind: "variable" | "pou", owner: string, oldName: string, newName: string, bare: boolean): string | undefined {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (kind === "pou") {
+    const m = new RegExp(`^(\\s*)${esc(oldName)}(\\s*\\.)`, "i").exec(event);
+    return m ? event.replace(m[0], `${m[1]}${newName}${m[2]}`) : undefined;
+  }
+  const q = new RegExp(`^(\\s*${esc(owner)}\\s*\\.\\s*)${esc(oldName)}(\\s*)$`, "i").exec(event);
+  if (q) return `${q[1]}${newName}${q[2]}`;
+  if (bare && new RegExp(`^\\s*${esc(oldName)}\\s*$`, "i").test(event)) return event.replace(new RegExp(esc(oldName), "i"), newName);
+  return undefined;
 }
 
 interface Spot {
@@ -223,7 +284,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     "rename_symbol",
     {
       description:
-        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, and I/O channels in the device tree mapped to it. Works for objects in folders. kind 'variable': name is the variable, owner the POU or GVL that declares it; when other objects declare a variable of the same name, only the owner's is renamed (its own uses, and uses through an instance of it). kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
+        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU or GVL that declares it; when other objects declare a variable of the same name, only the owner's is renamed (its own uses, and uses through an instance of it). kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
       inputSchema: z.object({
         kind: z.enum(["variable", "pou"]),
         owner: z.string().describe("POU or GVL that declares the variable, or the POU to rename, e.g. 'FB_Pump' or 'Folder1/FB_Pump'"),
@@ -246,8 +307,12 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
         let refs = r.references;
         if (!refs.length) throw new Error(`No references to ${oldName}${kind === "variable" ? ` (declared in ${owner}?)` : ""}: check the name, and that the application compiles.`);
         const isIo = (x: Ref) => /^IoConfig/i.test(x.pou);
-        const ioRefs = refs.filter(isIo).length;
-        refs = refs.filter((x) => !isIo(x));
+        // An event task's trigger is reported as '__Event__Function__<task>', without a location.
+        const isEvent = (x: Ref) => /^__Event__Function__/i.test(x.pou);
+        const ioList = refs.filter(isIo);
+        const ioRefs = ioList.length;
+        const eventRefs = refs.filter(isEvent).length;
+        refs = refs.filter((x) => !isIo(x) && !isEvent(x));
         const inOwner = (key: string) => key === ownerKey || key.startsWith(`${ownerKey}.`);
         const keyOfRef = (x: Ref) => {
           const n = index.find(x.pou);
@@ -332,6 +397,31 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
             );
         }
 
+        // A constant used in type bounds (ARRAY[0..c_iMax - 1], STRING(c_iLen)): CODESYS's
+        // cross-references leave these out, so the declarations in its scope are searched.
+        const bounds = new Map<string, Spot[]>();
+        if (kind === "variable") {
+          const declRef = refs.find((x) => /^declaration$/i.test(x.access) && keyOfRef(x) === ownerKey);
+          const dl = declRef ? parseLocation(declRef.location) : undefined;
+          const ownerText = textOf.get(ownerNode.path.toLowerCase())?.declaration;
+          if (dl && ownerText && isConstantAt(ownerText, dl.line)) {
+            const isGvl = ownerNode.kind === "gvl";
+            const inside = (p: string) => p === ownerNode.path || p.startsWith(`${ownerNode.path}/`);
+            const scope = tree.nodes.filter((n) => (isGvl ? ["pou", "method", "gvl", "dut", "property"].includes(n.kind) : inside(n.path)));
+            const need = scope.map((n) => n.path).filter((p) => !textOf.has(p.toLowerCase()));
+            if (need.length) for (const o of (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: need })).objects) textOf.set(o.path.toLowerCase(), o);
+            for (const n of scope) {
+              const o = textOf.get(n.path.toLowerCase());
+              if (!o?.declaration) continue;
+              const own = n.path === ownerNode.path;
+              // Bare names in another object are the owner's only if that object doesn't declare its own.
+              const bare = own || (declaredType(o.declaration, oldName) === undefined && (isGvl || inside(n.path)));
+              const spots = boundUses(o.declaration, oldName, { qualifier: isGvl ? ownerName : undefined, bare });
+              if (spots.length) bounds.set(n.path, spots);
+            }
+          }
+        }
+
         const byObj = new Map<string, { declaration: Spot[]; implementation: Spot[] }>();
         const skipped: string[] = [];
         for (const x of refs) {
@@ -350,6 +440,11 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           const e = byObj.get(ownerNode.path) ?? { declaration: [], implementation: [] };
           e.declaration.push({ line: 1 });
           byObj.set(ownerNode.path, e);
+        }
+        for (const [path, spots] of bounds) {
+          const e = byObj.get(path) ?? { declaration: [], implementation: [] };
+          e.declaration.push(...spots);
+          byObj.set(path, e);
         }
         const missing = [...byObj.keys()].filter((p) => !textOf.has(p.toLowerCase()));
         if (missing.length) for (const o of (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: missing })).objects) textOf.set(o.path.toLowerCase(), o);
@@ -381,37 +476,84 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
         }
         if (kind === "pou") await b.call("object.rename", { path: ownerNode.path, new_name: newName, save: false });
 
+        // An event task triggered by the renamed variable (or by a variable of the renamed GVL/program).
+        let events = "";
+        {
+          const t = await b.call<{ tasks: { name: string; event?: string | null }[] }>("tasks.list", {}).catch(() => ({ tasks: [] as { name: string; event?: string | null }[] }));
+          const moved: string[] = [];
+          for (const task of t.tasks) {
+            const to = task.event ? renamedEvent(task.event, kind, ownerName, oldName, newName, ownerNode.kind === "gvl") : undefined;
+            if (!to) continue;
+            await b.call("task.configure", { name: task.name, event: to, save: false });
+            moved.push(`${task.name} (${task.event} -> ${to})`);
+          }
+          if (moved.length) events = `Task event updated: ${moved.join(", ")}.`;
+          else if (eventRefs) skipped.push(`the event of ${eventRefs} task(s) (configure_task)`);
+        }
+
         // I/O channels mapped to the renamed variable (or program/GVL): their mapping strings name it.
         let io = "";
         if (ioRefs) {
           const app = tree.application ?? "Application";
           const pairs: { from: string; to: string }[] = [];
+          const unresolved: string[] = [];
           if (kind === "pou") pairs.push({ from: `${app}.${oldName}`, to: `${app}.${newName}` });
-          else if (ownerNode.kind === "gvl" || ownerNode.kind === "pou") {
-            pairs.push({ from: `${app}.${ownerName}.${oldName}`, to: `${app}.${ownerName}.${newName}` });
-            // Members of the owner's instances in programs and GVLs (Application.PLC_PRG.fbA.iX).
-            const inst = await b.call<{ references: Ref[] }>("lang.xref", { name: ownerName, kind: "pou", build: false }, { timeoutMs: 300_000 }).catch(() => ({ references: [] as Ref[] }));
-            for (const x of inst.references) {
-              const loc = parseLocation(x.location);
-              const n = index.find(x.pou);
-              if (!loc || loc.part !== "declaration" || !n) continue;
-              const o = textOf.get(n.path.toLowerCase()) ?? (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: [n.path] })).objects[0];
-              const l = o?.declaration?.split(/\r?\n/)[loc.line - 1] ?? "";
-              const m = new RegExp(`^\\s*(${IDENT}(?:\\s*,\\s*${IDENT})*)\\s*:`).exec(l);
-              for (const v of m ? m[1]!.split(",").map((s) => s.trim()) : []) pairs.push({ from: `${app}.${n.name}.${v}.${oldName}`, to: `${app}.${n.name}.${v}.${newName}` });
+          else {
+            // Each I/O reference names its mapping in full ('GVL_IO.aMeas[0].wConf', 'PLC_PRG.fbA.fbInner.iX'):
+            // follow the declarations along it to the type that holds the name, and remap it if that's the owner.
+            const declOf = async (name: string) => {
+              const n = index.find(name);
+              if (!n) return undefined;
+              let o = textOf.get(n.path.toLowerCase());
+              if (!o) {
+                o = (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: [n.path] })).objects[0];
+                if (o) textOf.set(n.path.toLowerCase(), o);
+              }
+              return o?.declaration;
+            };
+            const holder = async (parts: string[]): Promise<string | undefined> => {
+              if (!parts.length) return undefined;
+              if (parts.length === 1) return parts[0]!.toLowerCase(); // GVL_IO.x, PLC_PRG.x
+              let type: string | undefined = parts[0]!;
+              for (const p of parts.slice(1)) {
+                const d: string | undefined = type ? await declOf(type) : undefined;
+                type = d ? declaredType(d, p) : undefined;
+                if (!type) return undefined;
+              }
+              return type;
+            };
+            const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            let untold = 0;
+            for (const x of ioList) {
+              // The text is 'GVL_IO.aMeas[0].wConf (Read)'.
+              const full = x.text.replace(/\s*\([^()]*\)\s*$/, "").trim().replace(new RegExp(`^${esc(app)}\\s*\\.\\s*`, "i"), "");
+              if (!full) {
+                untold++;
+                continue;
+              }
+              const parts = memberChain(full);
+              if (parts[parts.length - 1]?.toLowerCase() !== oldName.toLowerCase()) continue;
+              const h = await holder(parts.slice(0, -1));
+              if (h === undefined) unresolved.push(full);
+              else if (h === ownerName.toLowerCase()) pairs.push({ from: `${app}.${full}`, to: `${app}.${full.replace(new RegExp(`${esc(oldName)}(\\s*)$`, "i"), `${newName}$1`)}` });
             }
+            // References without the mapped path (not seen on SP21): the owner's own variable, indexes and members kept.
+            if (untold && (ownerNode.kind === "gvl" || ownerNode.kind === "pou")) pairs.push({ from: `${app}.${ownerName}.${oldName}`, to: `${app}.${ownerName}.${newName}` });
           }
-          const re = await b.call<{ changed: { device: string; key: string; from: string; to: string }[] }>("devices.remap", { pairs, save: false }, { timeoutMs: 300_000 });
+          const re = pairs.length ? await b.call<{ changed: { device: string; key: string; from: string; to: string }[] }>("devices.remap", { pairs, save: false }, { timeoutMs: 300_000 }) : { changed: [] };
           const devices = new Set(re.changed.map((c) => c.device));
-          io = re.changed.length
-            ? `Remapped ${re.changed.length} I/O channel(s) on ${devices.size} device(s): ${re.changed.slice(0, 8).map((c) => `${c.device} ${c.from} -> ${c.to}`).join("; ")}${re.changed.length > 8 ? "; ..." : ""}.`
-            : `The I/O configuration uses ${oldName} (${ioRefs} reference(s)), but no channel mapping matched: check the device tree (get_devices), or the next build fails.`;
-          if (!re.changed.length) skipped.push("I/O mapping in the device tree");
+          if (re.changed.length) io = `Remapped ${re.changed.length} I/O channel(s) on ${devices.size} device(s): ${re.changed.slice(0, 8).map((c) => `${c.device} ${c.from} -> ${c.to}`).join("; ")}${re.changed.length > 8 ? "; ..." : ""}.`;
+          else if (pairs.length) {
+            io = `The I/O configuration maps ${pairs.map((p) => p.from).join(", ")}, but no channel mapping matched: check the device tree (get_devices), or the next build fails.`;
+            skipped.push("I/O mapping in the device tree");
+          }
+          if (unresolved.length) skipped.push(`I/O mapping ${unresolved.join(", ")} (can't tell whose ${oldName} it is)`);
         }
         await b.call("project.save", {}).catch(() => undefined);
         const text = [
           `Renamed ${kind === "pou" ? ownerNode.path : `${ownerNode.path}.${oldName}`} to ${newName}: ${count} occurrence(s) in ${changed.length} object(s) (${changed.join(", ")}).`,
           io,
+          events,
           skipped.length ? `Not changed (do these by hand): ${skipped.join(", ")}.` : "",
           "Compile to check.",
         ]

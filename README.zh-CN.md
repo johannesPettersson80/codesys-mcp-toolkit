@@ -216,6 +216,13 @@ HMI 只写入 CODESYS 自带的仿真，不会连接真实控制器。截图使�
 
 可以把某个画块限制为某个用户组及以上：`access: {min: 'Maintenance'}` 让较低的用户组只能看到、不能操作，
 `below: 'hide'` 则对它们隐藏。权限设置在 CODESYS 自己的元素上，未登录时同样生效。
+不使用可视化用户管理的机器，在画面上设置 `login: false`：没有登录按钮、用户组和访问权限；
+`login: 'auto'` 只在有 `access` 画块的页面上显示登录按钮。
+
+在 CODESYS 中手工制作的部分（Trend 或 Table 元素、自己的面板或页面）放进 `frame` 画块：
+`{type: 'frame', visu: 'Visu_SpeedTrend', params: {inst: 'PLC_PRG.fbAxis1'}}` 用 CODESYS 的
+Frame 元素显示这个可视化。导出会重建自己的页面，但不会修改或删除你的可视化；如果它还不存在，
+导出会创建一个空的供你填写。浏览器 HMI 中显示一个占位框。
 
 报警是 CODESYS 自己的报警，而不是 HMI 中的副本：导出会创建报警配置（Alarm Configuration）中的
 报警组，包括观察条件、报警类别和报警消息，由 CODESYS 的报警管理器在 PLC 中计算。在仿真中触发

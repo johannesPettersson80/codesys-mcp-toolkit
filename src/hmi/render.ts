@@ -9,7 +9,7 @@
  */
 import { ICONS, iconSvg, type IconName } from "./icons.js";
 import { routed, itemKey, labelSpots, nearestOnLine, type LabelSpot, lineEnds, instrumentTap, PUMP_CASING, tankReading, drawOrder } from "./route.js";
-import { hasDock, type Faceplate, type Machine, type ProcessItem, type Screen, type Tone, type Widget } from "./spec.js";
+import { hasDock, showsLogin, type Faceplate, type Machine, type ProcessItem, type Screen, type Tone, type Widget } from "./spec.js";
 import { BUILTIN_SYMBOLS, findPictogram, findSymbol, INSTRUMENT_SYMBOLS, pictogramSize, scopeIds, symbolBox, symbolSize, upright, type SymbolDef, type SymbolLib } from "./symbols.js";
 import { hasCjk, scaleOf, SPACE, textLen, themeCss, themeFor, TYPE, UI_WORDS, uiWords, type UiWords } from "./theme.js";
 
@@ -197,8 +197,8 @@ export function renderScreen(screen: Screen, page: PageContext = {}): Rendered {
   const tiles = screen.widgets.map((wg) => {
     const box = tileBox(screen, wg.at, rail);
     const inner = widget(wg, box, k, bind, id, face, lib);
-    // Access rights apply in CODESYS's visualization after Login; the browser marks them.
-    const lock = wg.access ? `<span class="t-lock" title="${esc(`In CODESYS: operated by ${wg.access.min} and up${wg.access.below === "hide" ? ", hidden from lower groups" : ""}`)}">${iconSvg("login", r1(12 * k))}${esc(wg.access.min)}</span>` : "";
+    // Access rights apply in CODESYS's visualization after Login; the browser marks them (none on a page without Login).
+    const lock = wg.access && showsLogin(screen) ?`<span class="t-lock" title="${esc(`In CODESYS: operated by ${wg.access.min} and up${wg.access.below === "hide" ? ", hidden from lower groups" : ""}`)}">${iconSvg("login", r1(12 * k))}${esc(wg.access.min)}</span>` : "";
     const head = wg.title || wg.icon ? `<div class="t-head">${wg.icon ? iconSvg(wg.icon, r1(16 * k), "ic t-ic") : ""}<span class="t-title${hasCjk(wg.title ?? "") ? " cjk" : ""}">${esc(wg.title ?? "")}</span>${lock}</div>` : lock;
     return `<section class="tile t-${wg.type}${wg.title || wg.icon ? "" : " untitled"}" style="left:${r1(box.x)}px;top:${r1(box.y)}px;width:${r1(box.w)}px;height:${r1(box.h)}px">${head}<div class="t-body">${inner}</div></section>`;
   });
@@ -391,6 +391,9 @@ function widget(w: Widget, box: { w: number; h: number }, k: number, bind: Bind,
     }
     case "text":
       return `<div class="txt">${esc(w.text).replace(/\n/g, "<br>")}</div>`;
+    case "frame":
+      // The user's own CODESYS visualization: only CODESYS can draw it, so a placeholder names it.
+      return `<div class="frm" title="Shown in CODESYS's visualization (hmi_export_codesys)">${iconSvg("machine", r1(22 * k), "ic frm-ic")}<span class="frm-name">${esc(w.visu)}</span><span class="frm-note">CODESYS visualization</span></div>`;
     case "recipe": {
       const prg = `PRG_Recipe_${w.recipe}`;
       const rows = w.recipes
@@ -837,6 +840,7 @@ export const HMI_CSS = String.raw`
 .al-hist{list-style:none;margin:0;padding:0;font-size:var(--f-small);flex:1 1 0;min-height:0;overflow:hidden;display:flex;flex-direction:column;flex-wrap:wrap;align-content:flex-start}.al-hist li{width:100%;display:flex;gap:calc(12px*var(--k));padding:calc(5px*var(--k)) 0;border-bottom:1px solid var(--line)}.al-hist li:last-child{border-bottom:0}
 .al-hist .h-t{color:var(--muted);font-variant-numeric:tabular-nums;flex:none}.al-hist .h-x{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.al-hist .h-s{color:var(--muted)}.al-hist .st-active .h-s{color:var(--alarm);font-weight:600}
 .txt{font-size:var(--f-body);line-height:1.5;color:var(--text2)}.t-text .t-body{justify-content:flex-start}
+.frm{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(4px*var(--k));border:1px dashed var(--line);border-radius:calc(6px*var(--k));color:var(--muted);min-height:0}.frm-ic{color:var(--muted)}.frm-name{font-size:var(--f-body);font-weight:600;color:var(--text2)}.frm-note{font-size:var(--f-tiny)}
 .rcp-active{font-size:var(--f-small);color:var(--text2);margin-bottom:calc(4px*var(--k))}.rcp-active b{color:var(--accent);margin-left:6px;font-size:var(--f-body)}
 .rcp-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}.rcp-list li{display:flex;align-items:center;gap:calc(8px*var(--k));padding:calc(6px*var(--k)) 0;border-bottom:1px solid var(--line)}.rcp-list li:last-child{border-bottom:0}
 .rcp-name{flex:1;min-width:0;font-size:var(--f-body);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.rcp-btn{flex:none;min-height:calc(32px*var(--k));padding:0 calc(12px*var(--k));font-size:var(--f-small)}

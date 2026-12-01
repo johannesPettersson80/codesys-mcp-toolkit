@@ -16,6 +16,11 @@
  *   --attach <dir>            work in a window you already have open instead of starting CODESYS: the
  *                             server writes <dir>\scripts\start_attach.py, which you run there with
  *                             Tools > Scripting > Execute Script File (a UI timer, so the window stays usable)
+ *   --attach-button           with --attach: also add a toolbar button that runs start_attach.py, through
+ *                             CODESYS's Script Commands (%LOCALAPPDATA%\CODESYS\Script Commands\config.json);
+ *                             restart CODESYS once, then put it on a toolbar (Tools > Customize)
+ *   --attach-button-dir <dir> the Script Commands folder to use instead (e.g. Machine Expert's
+ *                             LogicBuilder\Script Commands); implies --attach-button
  *   --show-window             start CODESYS with its window instead of headless, to watch the work.
  *                             The toolkit never closes that window itself.
  *
@@ -30,6 +35,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { CodesysBridge, pruneSessions } from "./bridge/bridge.js";
+import { ATTACH_BUTTON_NAME, defaultScriptCommandsDir, installAttachButton } from "./bridge/attach-button.js";
 import { ensureWorkspace, resolveCodesys } from "./codesys/install.js";
 import { createServer, VERSION } from "./server.js";
 import type { AppContext } from "./tools.js";
@@ -59,6 +65,8 @@ async function main() {
       "no-viewer": { type: "boolean" },
       "no-shared": { type: "boolean" },
       attach: { type: "string" },
+      "attach-button": { type: "boolean" },
+      "attach-button-dir": { type: "string" },
       "show-window": { type: "boolean" },
       "trust-runtime": { type: "string" },
       "mirror-dir": { type: "string" },
@@ -139,6 +147,21 @@ async function main() {
     log,
   });
   if (values["show-window"] && attachDir) log("--show-window has no effect with --attach: the window is already open");
+  if (values["attach-button"] || values["attach-button-dir"]) {
+    if (!attachDir) log("--attach-button needs --attach <dir>: no button added");
+    else {
+      try {
+        const r = installAttachButton(values["attach-button-dir"] ? resolve(values["attach-button-dir"]) : defaultScriptCommandsDir(), bridge.attachScript!);
+        log(
+          r.changed
+            ? `toolbar button "${ATTACH_BUTTON_NAME}" added to ${r.config}: restart CODESYS once, then put it on a toolbar (Tools > Customize > Toolbars, category ScriptEngine Commands)`
+            : `toolbar button "${ATTACH_BUTTON_NAME}" already in ${r.config}`,
+        );
+      } catch (e) {
+        log(`toolbar button not added: ${(e as Error).message}`);
+      }
+    }
+  }
   const ctx: AppContext = {
     bridge,
     autosave: !values["no-autosave"],
