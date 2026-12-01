@@ -223,6 +223,17 @@ export const widgetSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), ...base, text: z.string() }),
   z
     .object({
+      type: z.literal("frame"),
+      ...base,
+      visu: z
+        .string()
+        .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "must be the name of a CODESYS visualization, e.g. 'Visu_SpeedTrend'")
+        .describe("A visualization you make and keep in CODESYS (e.g. 'Visu_SpeedTrend'): the export shows it in a CODESYS Frame and never changes or deletes it; if it's missing, the export creates it empty once"),
+      params: z.record(z.string(), z.string()).optional().describe("Values for the visualization's interface (its VAR_IN_OUT / VAR_INPUT), e.g. {inst: 'PLC_PRG.fbAxis1'}"),
+    })
+    .describe("A hand-made CODESYS visualization (a trend, a table, your own faceplate) inside a card: kept across exports; the browser shows a placeholder"),
+  z
+    .object({
       type: z.literal("recipe"),
       ...base,
       recipe: z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).describe("The name given to create_recipes"),
@@ -284,6 +295,10 @@ export const screenSchema = z.object({
     .optional()
     .describe("Brand colour for highlights (current page, accent tiles, flow), e.g. '#e30613'; text on it turns black or white to stay readable"),
   machine: machineSchema.optional(),
+  login: z
+    .union([z.boolean(), z.literal("auto")])
+    .default(true)
+    .describe("The Login button in CODESYS's top bar: true (default), false (no Login, and the export sets up no user management or access rights for this page), or 'auto' (only when a tile on this page has access)"),
   size: z.enum(["1280x720", "1920x1080", "1024x768", "800x480"]).default("1280x720").describe("Panel resolution; use the same on every page"),
   grid: z.tuple([z.number().int().min(2).max(24), z.number().int().min(2).max(16)]).default([12, 8]).describe("[columns, rows]"),
   widgets: z.array(widgetSchema).min(1),
@@ -302,6 +317,18 @@ export type Machine = z.infer<typeof machineSchema>;
 export function hasDock(s: { machine?: { start?: string; stop?: string; reset?: string; mode?: unknown } }): boolean {
   const m = s.machine;
   return !!m && !!(m.start || m.stop || m.reset || m.mode);
+}
+
+/** Whether a visualization is one hmi_export_codesys builds (and so rebuilds): a page or a faceplate dialog. */
+export function generatedVisu(name: string, screens: string[]): boolean {
+  const n = name.toLowerCase();
+  return n.startsWith("dlg_") || screens.some((s) => n === `visu_${s.toLowerCase()}`);
+}
+
+/** Whether a page shows the Login button (and gets access rights) in CODESYS. */
+export function showsLogin(s: { login?: boolean | "auto"; widgets: { access?: unknown }[] }): boolean {
+  const l = s.login ?? true;
+  return l === "auto" ? s.widgets.some((w) => !!w.access) : l;
 }
 
 /** Every alarm on any screen, for the header's alarm count. */
@@ -405,6 +432,7 @@ export function layoutProblems(s: Screen, lib: SymbolLib = BUILTIN_SYMBOLS): str
   });
   s.widgets.forEach((w, i) => {
     if (w.type === "process") for (const msg of routeProblems(w.items, lib)) out.push(`widget ${i + 1} (process): ${msg}`);
+    if (w.type === "frame" && generatedVisu(w.visu, [s.name])) out.push(`widget ${i + 1} (frame): ${w.visu} is a page the export rebuilds; a frame shows a visualization of your own, e.g. 'Visu_SpeedTrend'.`);
   });
   return out;
 }

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- HMI `frame` widget (#19): `{type: 'frame', visu: 'Visu_SpeedTrend', params: {...}}` shows a
+  visualization you make by hand in CODESYS (a Trend or Table element, your own faceplate) in a
+  CODESYS Frame element on a card. `hmi_export_codesys` rebuilds its own pages but never changes
+  or deletes that visualization; when it's missing, the export creates it empty once. The
+  browser HMI shows a placeholder. A frame on a page or dialog the export rebuilds is refused.
+  Checked in CODESYS V3.5 SP21 (`test/live/hmi-frame.live.test.ts`).
+- Screen setting `login` (#18): `false` leaves out the Login button, and with it the user groups
+  and the tiles' access rights; `'auto'` shows Login only on a page with an `access` tile. The
+  default (`true`) is unchanged.
+- `--attach-button` (#17): with `--attach`, the server adds "CODESYS MCP: attach" to CODESYS's
+  Script Commands (`%LOCALAPPDATA%\CODESYS\Script Commands\config.json`, keeping commands
+  already there), so `start_attach.py` runs from a toolbar button. `--attach-button-dir` picks
+  another folder, such as Machine Expert's `LogicBuilder\Script Commands`. The command runs a
+  launcher next to `config.json` (CODESYS refuses absolute script paths there). Checked in
+  CODESYS V3.5 SP21: the command, run in a window, attached the toolkit.
+
+### Fixed
+
+- `rename_symbol` (#16, from a rename of a whole project):
+  - a constant used in array or STRING bounds (`ARRAY[0..GVL_X.c_iMax - 1]`, also a constant of
+    the FB itself) is renamed there too; CODESYS's cross-references leave those uses out;
+  - an event task triggered by the renamed variable (`GVL_X.xTrigger`) gets the new name, where
+    before it was reported as not changed;
+  - I/O mappings are remapped from the path CODESYS reports for each one, so a renamed struct
+    member (`GVL_IO.aMeas[0].wConf`) and a member of a nested FB instance
+    (`PLC_PRG.fbA.fbInner.iX`) are remapped too; mappings to another type's member of the same
+    name are left alone.
+  Checked in CODESYS V3.5 SP21 (`test/live/rename.live.test.ts`).
+
 ## [2.13.0] - 2026-11-27
 
 ### Added

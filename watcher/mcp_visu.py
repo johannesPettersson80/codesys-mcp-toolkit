@@ -418,6 +418,7 @@ def op_visu_build(args):
     corners = []
     wrapped = []
     access = []
+    frames = []
     queue = list(args.get("elements") or [])
     editor = {}
     # The plain elements in as few transactions as possible: each run of them between editor
@@ -426,6 +427,18 @@ def op_visu_build(args):
     # (Before, one editor element put every element of the page in a transaction of its own.)
     i = -1
     while queue:
+        if queue[0]["kind"] == "frame":
+            el = queue.pop(0)
+            i += 1
+            label = el.get("name") or "E%d" % i
+            try:
+                e, created = _frame_element(c, visu, el, warnings)
+                frames.append({"visu": el["visu"], "created": created})
+                if el.get("access"):
+                    access.append((e.id, el["access"]))
+            except Exception as ex:
+                warnings.append("%s: frame for %s not added: %s" % (label, el.get("visu"), to_text(ex)[:200]))
+            continue
         if queue[0]["kind"] == "complex":
             el = queue.pop(0)
             i += 1
@@ -447,7 +460,7 @@ def op_visu_build(args):
                 access.append((e.id, el["access"]))
             continue
         run = []
-        while queue and queue[0]["kind"] != "complex":
+        while queue and queue[0]["kind"] not in ("complex", "frame"):
             run.append(queue.pop(0))
         made = _create_all(c, visu, run, warnings, i + 1)
         by_id = dict((x.id, x) for x in visu.visual_element_list)
@@ -458,7 +471,34 @@ def op_visu_build(args):
             eid, done = made[k]
             _finish(visu, el, by_id[eid], eid, done, el.get("name") or "E%d" % i, warnings, access, wrapped, corners)
     _finish_page(c, visu, args, access, wrapped, corners, warnings)
-    return {"name": name_of(visu), "path": name_of(visu), "kind": "visualization", "elements": len(visu.visual_element_list), "warnings": warnings, "saved": c.save_if(args)}
+    return {"name": name_of(visu), "path": name_of(visu), "kind": "visualization", "elements": len(visu.visual_element_list), "warnings": warnings, "frames": frames, "saved": c.save_if(args)}
+
+
+def _frame_element(c, visu, el, warnings):
+    """A Frame element showing the user's own visualization el['visu'], with el['params'] for its
+    interface (documented scripting: create_frame_reference, set_parameter, set_frame_references).
+    That visualization is never changed: when it's missing, an empty one is created once.
+    Returns (element, created)."""
+    from System.Collections.Generic import List
+    target = el["visu"]
+    created = False
+    if _find_child_deep(c, target) is None:
+        c.app.create_visualobject(target)
+        created = True
+    e = visu.visual_element_list.add_element(se.VisualElementType.Frame)
+    for p, k in (("Position.X", "x"), ("Position.Y", "y"), ("Position.Width", "w"), ("Position.Height", "h")):
+        e.set_property(p, int(el[k]))
+    ref = visu.create_frame_reference(target)
+    for name, value in sorted((el.get("params") or {}).items()):
+        try:
+            ref.set_parameter(name, value)
+        except Exception as ex:
+            warnings.append("frame %s parameter %s: %s" % (target, name, to_text(ex)[:160]))
+    lst = List[ref.GetType().GetInterface("IScriptVisualFrameReference") or ref.GetType()]()
+    lst.Add(ref)
+    eid = e.id
+    e.set_frame_references(lst)
+    return (_script_element(visu, eid) or e), created
 
 
 def _finish(visu, el, e, eid, done, label, warnings, access, wrapped, corners):
