@@ -14,7 +14,7 @@ import { BUILTIN_SYMBOLS } from "../src/hmi/symbols.js";
 import { canvasOf, cardWarnings, HMI_CSS, tileBox } from "../src/hmi/render.js";
 import { THEMES } from "../src/hmi/theme.js";
 import type { ProcessItem } from "../src/hmi/spec.js";
-import { findBrowser, symbolSheet } from "../src/hmi/service.js";
+import { findBrowser, runBrowser, symbolSheet } from "../src/hmi/service.js";
 import { layoutProblems, plcValue, screenSchema, screenVariables } from "../src/hmi/spec.js";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
@@ -39,6 +39,32 @@ const SCREEN = {
     { type: "alarms", title: "Alarms", at: [1, 6, 6, 3], items: [{ active: "PLC_PRG.xHigh", text: "High level <T-101>" }] },
   ],
 };
+
+describe("headless browser runs", () => {
+  // Edge 158 hands the job to another process and exits at once; the file appears about a second later.
+  /** A stand-in browser: starts a detached process that writes `out` after `ms`, and exits at once. */
+  const handOff = (dir: string, out: string, ms: number) => {
+    const child = join(dir, "child.js");
+    writeFileSync(child, "setTimeout(() => require('fs').writeFileSync(process.argv[2], 'x'.repeat(64)), Number(process.argv[3]));");
+    const parent = join(dir, "browser.js");
+    writeFileSync(parent, "require('child_process').spawn(process.execPath, process.argv.slice(2), { detached: true, stdio: 'ignore' }).unref();");
+    return [parent, child, out, String(ms)];
+  };
+
+  it("waits for the file a browser writes after its first process has exited", async () => {
+    const dir = tempDir("cmcp-browser-");
+    const out = join(dir, "shot.png");
+    const t0 = Date.now();
+    await runBrowser(process.execPath, handOff(dir, out, 800), out, 10_000, "screenshot");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(700);
+    expect(readFileSync(out, "utf8")).toBe("x".repeat(64));
+  });
+
+  it("still fails when no file comes", async () => {
+    const out = join(tempDir("cmcp-browser-"), "none.png");
+    await expect(runBrowser(process.execPath, ["-e", "0"], out, 1_000, "screenshot")).rejects.toThrow(/the browser wrote no screenshot/);
+  });
+});
 
 describe("HMI spec and renderer", () => {
   it("parses a screen with defaults and lists its variables", () => {
