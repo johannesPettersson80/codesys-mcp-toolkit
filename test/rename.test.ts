@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
-import { declaredType, ObjectIndex, useContext } from "../src/codesys/lang.js";
+import { declaredType, isReservedName, ObjectIndex, useContext } from "../src/codesys/lang.js";
 import { tempDir, viaCodesys } from "./helpers.js";
 
 interface Obj {
@@ -313,6 +313,19 @@ describe("rename_symbol", () => {
     const rn = await rename(n, { kind: "variable", owner: "FB_Inner", name: "iX", newName: "iCount" });
     expect(rn.isError, rn.text).toBe(false);
     expect(n.remaps[0]).toEqual([{ from: "Application.PLC_PRG.fbA.fbInner.iX", to: "Application.PLC_PRG.fbA.fbInner.iCount" }]);
+  });
+
+  it("refuses a name CODESYS reserves, in any case, before anything changes (#16, 10)", async () => {
+    for (const newName of ["sT", "ST", "r", "Max", "end_var", "WORD"]) {
+      const s = folder();
+      const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iFoo", newName });
+      expect(r.isError, newName).toBe(true);
+      expect(r.text).toMatch(new RegExp(`CODESYS reserves ${newName.toUpperCase()} \\(a keyword, operator or type name\\)\\. Nothing was changed`));
+      expect(s.writes).toEqual([]);
+    }
+    expect(isReservedName("sTime")).toBe(false);
+    expect(isReservedName("JMP")).toBe(false); // CODESYS accepts it
+    expect((await rename(folder(), { kind: "variable", owner: "FB_A", name: "iFoo", newName: "sT1" })).isError).toBe(false);
   });
 
   it("renames a POU in a folder", async () => {
