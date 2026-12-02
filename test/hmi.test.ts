@@ -1,5 +1,5 @@
 /** HMI screens: spec, renderer, store, actions and the panel's live tools (fake CODESYS). */
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
@@ -892,6 +892,16 @@ describe("HMI actions over MCP (fake CODESYS)", () => {
     expect((await call("export_sources", { dir })).text).toMatch(/1 removed \(deleted objects\)/);
     expect(existsSync(join(dir, "FB_Gone.st"))).toBe(false);
     expect(existsSync(join(dir, "notes.md"))).toBe(true);
+    // An object renamed only in case (an earlier export wrote Plc_Prg.st): the file is kept, with
+    // the new spelling, also on a case-insensitive file system where both names are one file.
+    rmSync(join(dir, "PLC_PRG.st"));
+    writeFileSync(join(dir, "Plc_Prg.st"), "PROGRAM Plc_Prg\n");
+    const m = JSON.parse(readFileSync(join(dir, ".codesys-export.json"), "utf8")) as { files: string[] };
+    writeFileSync(join(dir, ".codesys-export.json"), JSON.stringify({ files: m.files.map((f) => (f === "PLC_PRG.st" ? "Plc_Prg.st" : f)) }));
+    const again = await call("export_sources", { dir });
+    expect(again.text).not.toMatch(/removed/);
+    expect(readdirSync(dir).filter((f) => /^plc_prg\.st$/i.test(f))).toEqual(["PLC_PRG.st"]);
+    expect(readFileSync(join(dir, "PLC_PRG.st"), "utf8")).toMatch(/^PROGRAM PLC_PRG/);
   });
 
   it("writes a project report with a commissioning checklist", async () => {

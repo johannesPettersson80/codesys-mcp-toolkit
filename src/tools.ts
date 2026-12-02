@@ -15,7 +15,7 @@ import { codesysWindowShot } from "./codesys/window-shot.js";
 import { compareSources, describeComparison, readSourceDir } from "./codesys/compare.js";
 import { screenVariables } from "./hmi/spec.js";
 import { reportProgress } from "./progress.js";
-import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { registerActionTool, type Action, type RegisterAction } from "./actions.js";
 import { getUiCapability } from "@modelcontextprotocol/ext-apps/server";
 import { existsSync, readFileSync } from "node:fs";
@@ -977,6 +977,15 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
         const MANIFEST = ".codesys-export.json";
         const manifestPath = join(root, MANIFEST);
         const before: string[] = existsSync(manifestPath) ? ((JSON.parse(readFileSync(manifestPath, "utf8")) as { files?: string[] }).files ?? []) : [];
+        // An object renamed only in case (Fb_A -> FB_A): on Windows the old file is the new one, so
+        // rename it to the new spelling instead of writing into it and then deleting it.
+        const lower = new Map([...files.keys()].map((f) => [f.toLowerCase(), f] as const));
+        for (const f of before) {
+          const now = lower.get(f.toLowerCase());
+          if (!now || now === f || f.includes("..") || !existsSync(join(root, f))) continue;
+          await mkdir(dirname(join(root, now)), { recursive: true });
+          await rename(join(root, f), join(root, now));
+        }
         let changed = 0;
         for (const [rel, text] of files) {
           const p = join(root, rel);
@@ -986,7 +995,7 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
             changed++;
           }
         }
-        const gone = before.filter((f) => !files.has(f) && !f.includes("..") && existsSync(join(root, f)));
+        const gone = before.filter((f) => !lower.has(f.toLowerCase()) && !f.includes("..") && existsSync(join(root, f)));
         for (const f of gone) await rm(join(root, f));
         await writeFile(manifestPath, `${JSON.stringify({ project: info.path, exported: new Date().toISOString(), files: [...files.keys()].sort() }, null, 2)}\n`, "utf8");
         const st = [...files.keys()].filter((f) => f.endsWith(".st")).length;
