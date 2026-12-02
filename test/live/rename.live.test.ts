@@ -98,6 +98,39 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     const key1 = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[1\]/m.exec(p2)?.[1];
     expect(key1, p2).toBeTruthy();
     await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key1, variable: "Application.GVL_IO.aMeas[0].wConf" }] });
+    // Issue #16 follow-up (1-5, 9): names that other things in scope have too. TON's PT stands in
+    // for MC_Power's Axis, E_Sys.MCS for SMC_COORD_SYSTEM.MCS, GVL_Dev.TrackLeft for a global axis.
+    await ok("batch", {
+      calls: [
+        { action: "create_object", args: { kind: "function_block", name: "FB_Lib", declaration: "FUNCTION_BLOCK FB_Lib\nVAR_INPUT\n    PT : TIME;\nEND_VAR\nVAR\n    fbTon : TON;\nEND_VAR", implementation: "fbTon(IN := TRUE, PT := PT);" } },
+        { action: "create_object", args: { kind: "dut", name: "E_Sys", dutType: "enum", declaration: "{attribute 'qualified_only'}\nTYPE E_Sys :\n(\n    ACS := 0,\n    MCS := 1\n);\nEND_TYPE" } },
+        { action: "create_object", args: { kind: "dut", name: "ST_Rec", declaration: "TYPE ST_Rec :\nSTRUCT\n    sTime : STRING;\nEND_STRUCT\nEND_TYPE" } },
+        { action: "create_object", args: { kind: "gvl", name: "GVL_Dev", declaration: "VAR_GLOBAL\n    TrackLeft : BOOL;\nEND_VAR" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Other", declaration: "FUNCTION_BLOCK FB_Other\nVAR_INPUT\n    i_uDist : UINT;\nEND_VAR", implementation: "" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_X", declaration: "FUNCTION_BLOCK FB_X\nVAR_INPUT\n    i_y : INT;\nEND_VAR", implementation: "" } },
+        {
+          action: "create_object",
+          args: {
+            kind: "function_block",
+            name: "FB_Mix",
+            declaration: "FUNCTION_BLOCK FB_Mix\nVAR_INPUT\n    TrackLeft : BOOL;\n    i_uDist : UINT;\nEND_VAR\nVAR\n    mcs : INT;\n    eSys : E_Sys;\n    sTime : STRING;\n    arr : ARRAY[0..1] OF ST_Rec;\n    fbLib : FB_Lib;\n    fbOther : FB_Other;\n    _fbX : FB_X;\nEND_VAR",
+            implementation: "IF TrackLeft THEN\n    mcs := 1;\nEND_IF\neSys := E_Sys.MCS;\nsTime := 'x';\narr[0].sTime := sTime;\nfbLib(PT := T#1S);\nfbOther(i_uDist := i_uDist);\nM();",
+          },
+        },
+        { action: "create_object", args: { kind: "method", name: "M", parent: "FB_Mix", declaration: "METHOD M : BOOL\nVAR_INPUT\nEND_VAR", implementation: "_fbX.i_y := 1;\n_fbX();" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Base", declaration: "FUNCTION_BLOCK FB_Base\nVAR_OUTPUT\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Derived", declaration: "FUNCTION_BLOCK FB_Derived EXTENDS FB_Base\nVAR\nEND_VAR", implementation: "iCount := iCount + 1;" } },
+        {
+          action: "create_object",
+          args: {
+            kind: "program",
+            name: "PRG_Mix",
+            declaration: "PROGRAM PRG_Mix\nVAR\n    fbMix : FB_Mix;\n    fbTon2 : TON;\n    fbD : FB_Derived;\n    e : E_Sys;\n    n : INT;\nEND_VAR",
+            implementation: "fbTon2(IN := TRUE, PT := T#2S);\nfbMix(TrackLeft := GVL_Dev.TrackLeft, i_uDist := 3);\nGVL_Dev.TrackLeft := fbTon2.Q;\ne := E_Sys.MCS;\nfbD();\nn := fbD.iCount;",
+          },
+        },
+      ],
+    });
     await builds();
   }, LONG);
 
@@ -122,6 +155,80 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     const r = await ok("rename_symbol", { kind: "variable", owner: "ST_Meas", name: "wConf", newName: "wConfidence" });
     expect(r).toMatch(/Remapped 1 I\/O channel\(s\) on 1 device\(s\): \S+ Application\.GVL_IO\.aMeas\[0\]\.wConf -> Application\.GVL_IO\.aMeas\[0\]\.wConfidence/);
     expect(await text("PRG_Ev")).toMatch(/GVL_IO\.aMeas\[1\]\.wConfidence := GVL_IO\.aMeas\[0\]\.wConfidence;/);
+    await builds();
+  }, LONG);
+
+  it("leaves a library FB parameter of the same name alone (#16, 1)", async () => {
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Lib", name: "PT", newName: "i_tPreset" });
+    expect(await text("FB_Lib")).toMatch(/i_tPreset : TIME;[\s\S]*fbTon\(IN := TRUE, PT := i_tPreset\);/);
+    expect(await text("FB_Mix")).toMatch(/fbLib\(i_tPreset := T#1S\);/);
+    expect(await text("PRG_Mix")).toMatch(/fbTon2\(IN := TRUE, PT := T#2S\);/);
+    await builds();
+  }, LONG);
+
+  it("leaves an enum literal and a global variable of the same name alone (#16, 2 and 3)", async () => {
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Mix", name: "mcs", newName: "_iMcs" });
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Mix", name: "TrackLeft", newName: "i_xTrackLeft" });
+    const mix = await text("FB_Mix");
+    expect(mix).toMatch(/IF i_xTrackLeft THEN\s+_iMcs := 1;/);
+    expect(mix).toMatch(/eSys := E_Sys\.MCS;/);
+    expect(await text("E_Sys")).toMatch(/MCS := 1/);
+    expect(await text("GVL_Dev")).toMatch(/TrackLeft : BOOL;/);
+    const prg = await text("PRG_Mix");
+    expect(prg).toMatch(/fbMix\(i_xTrackLeft := GVL_Dev\.TrackLeft, i_uDist := 3\);\s*GVL_Dev\.TrackLeft := fbTon2\.Q;\s*e := E_Sys\.MCS;/);
+    await builds();
+  }, LONG);
+
+  it("leaves a struct member and another FB's argument of the same name alone inside the owner (#16, 4 and 5)", async () => {
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Mix", name: "sTime", newName: "_sTime" });
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Mix", name: "i_uDist", newName: "i_uDistance" });
+    const mix = await text("FB_Mix");
+    expect(mix).toMatch(/_sTime := 'x';\s*arr\[0\]\.sTime := _sTime;/);
+    expect(mix).toMatch(/fbOther\(i_uDist := i_uDistance\);/);
+    expect(await text("ST_Rec")).toMatch(/sTime : STRING;/);
+    expect(await text("FB_Other")).toMatch(/i_uDist : UINT;/);
+    expect(await text("PRG_Mix")).toMatch(/i_uDistance := 3/);
+    await builds();
+  }, LONG);
+
+  it("renames through an instance used in the FB's method, and in a derived FB (#16, 9)", async () => {
+    await ok("rename_symbol", { kind: "variable", owner: "FB_X", name: "i_y", newName: "i_iY" });
+    expect(await text("FB_Mix/M")).toMatch(/_fbX\.i_iY := 1;/);
+    await ok("rename_symbol", { kind: "variable", owner: "FB_Base", name: "iCount", newName: "_iCount" });
+    expect(await text("FB_Base")).toMatch(/THIS\^\._iCount := 0;/);
+    expect(await text("FB_Derived")).toMatch(/_iCount := _iCount \+ 1;/);
+    expect(await text("PRG_Mix")).toMatch(/n := fbD\._iCount;/);
+    await builds();
+  }, LONG);
+
+  it("updates the HMI spec, so a re-export builds the pages with the new names", async () => {
+    await ok("batch", {
+      calls: [
+        { action: "create_object", args: { kind: "gvl", name: "GVL_Hmi", declaration: "VAR_GLOBAL\n    xLamp : BOOL;\n    rSpeed : REAL;\nEND_VAR" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Hmi", declaration: "FUNCTION_BLOCK FB_Hmi\nVAR_OUTPUT\n    xOn : BOOL;\nEND_VAR", implementation: "xOn := GVL_Hmi.xLamp;" } },
+        { action: "create_object", args: { kind: "program", name: "PRG_Hmi", declaration: "PROGRAM PRG_Hmi\nVAR\n    fbH : FB_Hmi;\nEND_VAR", implementation: "fbH();" } },
+      ],
+    });
+    await ok("hmi_save_screen", {
+      screen: {
+        name: "Main",
+        title: "Rename",
+        login: false,
+        widgets: [
+          { type: "status", title: "Lamp", at: [1, 1, 4, 3], items: [{ label: "On", on: "PRG_Hmi.fbH.xOn" }] },
+          { type: "buttons", title: "Lamp", at: [5, 1, 4, 3], items: [{ label: "Toggle", variable: "GVL_Hmi.xLamp" }] },
+          { type: "value", title: "Speed", at: [9, 1, 4, 3], value: "GVL_Hmi.rSpeed" },
+        ],
+      },
+    });
+    expect(await ok("hmi_export_codesys")).toMatch(/Compiles with 0 errors/);
+    const r1 = await ok("rename_symbol", { kind: "variable", owner: "FB_Hmi", name: "xOn", newName: "o_xOn" });
+    expect(r1).toMatch(/HMI: \d+ binding\(s\) updated in Rename\.hmi\.json \(PRG_Hmi\.fbH\.xOn -> PRG_Hmi\.fbH\.o_xOn\)/);
+    expect(r1).toMatch(/Run hmi_export_codesys: Visu_Main still binds the old name/);
+    const r2 = await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "xLamp", newName: "xLampCmd" });
+    expect(r2).toMatch(/GVL_Hmi\.xLamp -> GVL_Hmi\.xLampCmd/);
+    await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "rSpeed", newName: "rSpeedAct" });
+    expect(await ok("hmi_export_codesys")).toMatch(/Compiles with 0 errors/);
     await builds();
   }, LONG);
 

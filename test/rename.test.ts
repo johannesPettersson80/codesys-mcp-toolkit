@@ -9,8 +9,10 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
-import { declaredType, isReservedName, ObjectIndex, useContext } from "../src/codesys/lang.js";
+import { declaredType, isReservedName, ObjectIndex, renameHmiPaths, useContext } from "../src/codesys/lang.js";
 import { tempDir, viaCodesys } from "./helpers.js";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 interface Obj {
   kind: string;
@@ -92,8 +94,8 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
   return { bridge, writes, renames, remaps, objects, taskChanges };
 }
 
-async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>) {
-  const ctx = { bridge: s.bridge as unknown as AppContext["bridge"], autosave: false, workspace: tempDir(), startWaitMs: 0, project: { path: "X.project" } } as AppContext;
+async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>, project = "X.project") {
+  const ctx = { bridge: s.bridge as unknown as AppContext["bridge"], autosave: false, workspace: tempDir(), startWaitMs: 0, project: { path: project } } as AppContext;
   const server = createServer(ctx);
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
@@ -102,6 +104,30 @@ async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>)
   const r = (await client.callTool(viaCodesys("rename_symbol", args))) as { content: { text: string }[]; isError?: boolean };
   await client.close();
   return { text: r.content.map((c) => c.text).join("\n"), isError: !!r.isError };
+}
+
+/**
+ * The cross-references CODESYS gives for every variable called `name` in the objects: each use in
+ * their texts, a declaration where a ':' follows (the fixtures have no comments).
+ */
+function scan(objects: Record<string, Obj>, name: string): Ref[] {
+  const out: Ref[] = [];
+  for (const [path, o] of Object.entries(objects))
+    for (const [part, text] of [["Decl", o.declaration], ["Impl", o.implementation]] as const)
+      (text ?? "").split("\n").forEach((l, i) => {
+        if (part === "Decl" && i === 0) return; // the header
+        for (const m of l.matchAll(new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, "gi"))) {
+          const rest = l.slice(m.index + m[0].length);
+          // A variable (a : INT) or an enum value (MCS := 1): CODESYS gives both as a declaration.
+          const decl = part === "Decl" && (/^\s*(,|:(?!=))/.test(rest) || (o.kind === "dut" && /^\s*(:=|$)/.test(rest)));
+          out.push(ref(path.replace(/\//g, "."), i + 1, m.index + 1, part, decl ? "Declaration" : "Read"));
+        }
+      });
+  return out;
+}
+async function renameIn(objects: Record<string, Obj>, owner: string, name: string, newName: string) {
+  const s = stub(objects, { [`variable:${name.toLowerCase()}`]: scan(objects, name) });
+  return { s, r: await rename(s, { kind: "variable", owner, name, newName }) };
 }
 
 const ref = (pou: string, line: number, col: number, part: "Decl" | "Impl", access = part === "Decl" ? "Declaration" : "Read", text = ""): Ref => ({ access, pou, location: `Line ${line}, Column ${col} (${part})`, text });
@@ -129,7 +155,14 @@ describe("the object index", () => {
     expect(useContext("y := GVL_IO.fbA.iFoo;", 1, 17, "iFoo")).toEqual({ how: "member", chain: "GVL_IO.fbA" });
     expect(useContext("fbA(xGo := TRUE,\n    iFoo := 3);", 2, 5, "iFoo")).toEqual({ how: "argument", chain: "fbA" });
     expect(useContext("iFoo := 3;", 1, 1, "iFoo")).toEqual({ how: "plain" });
-    expect(useContext("y := afb[2].iFoo;", 1, 13, "iFoo")).toEqual({ how: "member" });
+    expect(useContext("y := afb[2].iFoo;", 1, 13, "iFoo")).toEqual({ how: "member", chain: "afb" });
+    expect(useContext("y := GVL.aSt[i + 1].fbX.iFoo;", 1, 25, "iFoo")).toEqual({ how: "member", chain: "GVL.aSt.fbX" });
+    expect(useContext("THIS^.iFoo := 1;", 1, 7, "iFoo")).toEqual({ how: "member", chain: "THIS" });
+    expect(useContext("y := GetFb().iFoo;", 1, 14, "iFoo")).toEqual({ how: "member" });
+    expect(useContext("afb[i](iFoo := 1);", 1, 8, "iFoo")).toEqual({ how: "argument", chain: "afb" });
+    expect(useContext("VAR\n    fbA : FB_A := (iFoo := 1);\nEND_VAR", 2, 20, "iFoo")).toEqual({ how: "argument", chain: "FB_A" });
+    expect(useContext("a : ARRAY[0..iFoo] OF INT;", 1, 14, "iFoo")).toEqual({ how: "plain" });
+    expect(useContext("x := 1; (* fbA.iFoo *) iFoo := 2;", 1, 24, "iFoo")).toEqual({ how: "plain" });
     expect(declaredType("VAR\n    a, fbA : Lib.FB_A; // the pump\nEND_VAR", "fbA")).toBe("fb_a");
     expect(declaredType("VAR\n    fbAlt : FB_B;\nEND_VAR", "fbA")).toBeUndefined();
   });
@@ -206,15 +239,21 @@ describe("rename_symbol", () => {
     expect(r.text).toMatch(/6 occurrence\(s\) in 3 object\(s\)/);
   });
 
-  it("refuses, changing nothing, when a use can't be told apart", async () => {
+  it("follows an array element, and refuses, changing nothing, when a use can't be told apart", async () => {
     const o = sharedObjects();
     o.PLC_PRG.declaration = "PROGRAM PLC_PRG\nVAR\n    afb : ARRAY[1..2] OF FB_A;\n    i : INT;\nEND_VAR";
     o.PLC_PRG.implementation = "i := afb[1].iCurrentState;";
     const s = stub(o, { "variable:icurrentstate": [ref("FB_A", 3, 5, "Decl"), ref("FB_B", 3, 5, "Decl"), ref("PLC_PRG", 1, 13, "Impl")] });
     const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" });
-    expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/can't be told apart \(nothing was changed\):\n- PLC_PRG Line 1, Column 13/);
-    expect(s.writes).toEqual([]);
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects.PLC_PRG!.implementation).toBe("i := afb[1].iState;");
+    const p = sharedObjects();
+    p.PLC_PRG.implementation = "i := GetA().iCurrentState;";
+    const t = stub(p, { "variable:icurrentstate": [ref("FB_A", 3, 5, "Decl"), ref("FB_A", 1, 1, "Impl", "Write"), ref("PLC_PRG", 1, 13, "Impl")] });
+    const rt = await rename(t, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" });
+    expect(rt.isError).toBe(true);
+    expect(rt.text).toMatch(/can't be told apart from FB_A\.iCurrentState \(nothing was changed\):\n- PLC_PRG Line 1, Column 13/);
+    expect(t.writes).toEqual([]);
   });
 
   it("remaps the I/O channels mapped to a renamed GVL variable, keeping the index", async () => {
@@ -326,6 +365,161 @@ describe("rename_symbol", () => {
     expect(isReservedName("sTime")).toBe(false);
     expect(isReservedName("JMP")).toBe(false); // CODESYS accepts it
     expect((await rename(folder(), { kind: "variable", owner: "FB_A", name: "iFoo", newName: "sT1" })).isError).toBe(false);
+  });
+
+  // Issue #16 follow-up (1-5, 9): the owner's uses only, also when no other object declares the name, and inside the owner.
+  it("leaves a library FB parameter of the same name alone", async () => {
+    const { s, r } = await renameIn(
+      {
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR_IN_OUT\n    Axis : AXIS_REF_SM3;\nEND_VAR\nVAR\n    fbPower : MC_Power;\nEND_VAR", implementation: "fbPower(Axis := Axis, Enable := TRUE);" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbPow : MC_Power;\n    afbStop : ARRAY[0..1] OF MC_Stop;\n    fbA : FB_A;\nEND_VAR", implementation: "fbPow(Axis := Drive1);\nafbStop[0](Axis := Drive1);\nfbA(Axis := Drive1);" },
+      },
+      "FB_A",
+      "Axis",
+      "io_Axis",
+    );
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects.FB_A!.declaration).toContain("io_Axis : AXIS_REF_SM3;");
+    expect(s.objects.FB_A!.implementation).toBe("fbPower(Axis := io_Axis, Enable := TRUE);");
+    expect(s.objects.PLC_PRG!.implementation).toBe("fbPow(Axis := Drive1);\nafbStop[0](Axis := Drive1);\nfbA(io_Axis := Drive1);");
+  });
+
+  it("leaves an enum literal and a global name of the same name alone", async () => {
+    const e = await renameIn(
+      {
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    mcs : INT;\n    eSys : SMC_COORD_SYSTEM;\nEND_VAR", implementation: "mcs := 1;\neSys := SMC_COORD_SYSTEM.MCS;" },
+        E_Sys: { kind: "dut", declaration: "TYPE E_Sys :\n(\n    ACS := 0,\n    MCS := 1\n);\nEND_TYPE" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    e : SMC_COORD_SYSTEM;\n    e2 : E_Sys;\nEND_VAR", implementation: "e := SMC_COORD_SYSTEM.MCS;\ne2 := E_Sys.MCS;" },
+      },
+      "FB_A",
+      "mcs",
+      "_iMcs",
+    );
+    expect(e.r.isError, e.r.text).toBe(false);
+    expect(e.s.objects.FB_A!.implementation).toBe("_iMcs := 1;\neSys := SMC_COORD_SYSTEM.MCS;");
+    expect(e.s.objects.PLC_PRG!.implementation).toBe("e := SMC_COORD_SYSTEM.MCS;\ne2 := E_Sys.MCS;");
+    expect(e.s.objects.E_Sys!.declaration).toContain("MCS := 1");
+    // TrackLeft is also a global axis in the device tree: not in any declaration of the project.
+    const g = await renameIn(
+      {
+        FB_Track: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Track\nVAR_INPUT\n    TrackLeft : BOOL;\nEND_VAR", implementation: "IF TrackLeft THEN\nEND_IF" },
+        PLC_PRG: {
+          kind: "pou",
+          declaration: "PROGRAM PLC_PRG\nVAR\n    fbT : FB_Track;\n    fbPow : MC_Power;\n    r : LREAL;\nEND_VAR",
+          implementation: "fbT(TrackLeft := TrackLeft.bRegulatorOn);\nfbPow(Axis := TrackLeft);\nr := TrackLeft.fActPosition;",
+        },
+      },
+      "FB_Track",
+      "TrackLeft",
+      "i_xTrackLeft",
+    );
+    expect(g.r.isError, g.r.text).toBe(false);
+    expect(g.s.objects.FB_Track!.implementation).toBe("IF i_xTrackLeft THEN\nEND_IF");
+    expect(g.s.objects.PLC_PRG!.implementation).toBe("fbT(i_xTrackLeft := TrackLeft.bRegulatorOn);\nfbPow(Axis := TrackLeft);\nr := TrackLeft.fActPosition;");
+  });
+
+  it("leaves a struct member and another FB's argument of the same name alone inside the owner", async () => {
+    const m = await renameIn(
+      {
+        ST_Rec: { kind: "dut", declaration: "TYPE ST_Rec :\nSTRUCT\n    sTime : STRING;\nEND_STRUCT\nEND_TYPE" },
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    sTime : STRING;\n    arr : ARRAY[0..1] OF ST_Rec;\n    i : INT;\nEND_VAR", implementation: "sTime := 'x';\narr[i].sTime := sTime;" },
+      },
+      "FB_A",
+      "sTime",
+      "_sTime",
+    );
+    expect(m.r.isError, m.r.text).toBe(false);
+    expect(m.s.objects.FB_A!.implementation).toBe("_sTime := 'x';\narr[i].sTime := _sTime;");
+    expect(m.s.objects.ST_Rec!.declaration).toContain("    sTime : STRING;");
+    const a = await renameIn(
+      {
+        FB_Other: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Other\nVAR_INPUT\n    i_uDistanceLeft : UINT;\nEND_VAR", implementation: "" },
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR_INPUT\n    i_uDistanceLeft : UINT;\nEND_VAR\nVAR\n    fbOther : FB_Other;\nEND_VAR", implementation: "fbOther(i_uDistanceLeft := i_uDistanceLeft);" },
+      },
+      "FB_A",
+      "i_uDistanceLeft",
+      "i_uDistLeft",
+    );
+    expect(a.r.isError, a.r.text).toBe(false);
+    expect(a.s.objects.FB_A!.implementation).toBe("fbOther(i_uDistanceLeft := i_uDistLeft);");
+    expect(a.s.objects.FB_Other!.declaration).toContain("i_uDistanceLeft : UINT;");
+  });
+
+  it("renames through an instance the FB declares, used in its method, and in derived FBs", async () => {
+    const i = await renameIn(
+      {
+        FB_X: { kind: "pou", declaration: "FUNCTION_BLOCK FB_X\nVAR_INPUT\n    i_y : INT;\nEND_VAR", implementation: "" },
+        FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    _fbX : FB_X;\nEND_VAR", implementation: "_Method();" },
+        "FB_A/_Method": { kind: "method", declaration: "METHOD _Method : BOOL\nVAR_INPUT\nEND_VAR", implementation: "_fbX.i_y := 1;\n_fbX(i_y := 2);" },
+      },
+      "FB_X",
+      "i_y",
+      "i_iY",
+    );
+    expect(i.r.isError, i.r.text).toBe(false);
+    expect(i.s.objects["FB_A/_Method"]!.implementation).toBe("_fbX.i_iY := 1;\n_fbX(i_iY := 2);");
+    const d = await renameIn(
+      {
+        FB_Base: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Base\nVAR_OUTPUT\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" },
+        FB_Derived: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Derived EXTENDS FB_Base\nVAR\nEND_VAR", implementation: "iCount := iCount + 1;" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbD : FB_Derived;\n    iCount : INT;\nEND_VAR", implementation: "iCount := fbD.iCount;" },
+      },
+      "FB_Base",
+      "iCount",
+      "_iCount",
+    );
+    expect(d.r.isError, d.r.text).toBe(false);
+    expect(d.s.objects.FB_Base!.implementation).toBe("THIS^._iCount := 0;");
+    expect(d.s.objects.FB_Derived!.implementation).toBe("_iCount := _iCount + 1;");
+    expect(d.s.objects.PLC_PRG!.implementation).toBe("iCount := fbD._iCount;");
+  });
+
+  it("says, as an error, which visualization elements still bind the old name, and leaves another type's member alone", async () => {
+    // As CODESYS SP21 reports them: the visualization's Update, an element id, the bound path.
+    const visu = (id: number, path: string): Ref => ({ access: "Read", pou: "Visu_Overview.Update", location: `Element ID ${id}`, text: `${path} (Read)` });
+    const s = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu(8, "PLC_PRG.fbA.iCurrentState"), visu(11, "PLC_PRG.fbA.iCurrentState"), visu(11, "PLC_PRG.fbA.iCurrentState"), visu(12, "PLC_PRG.fbB.iCurrentState")] });
+    const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/Renamed FB_A\.iCurrentState to iState: 6 occurrence\(s\)/);
+    expect(r.text).toMatch(/Not changed \(do these by hand\): Visu_Overview \(visualization elements 8, 11\)\./);
+    expect(r.text).not.toMatch(/\b12\b/);
+  });
+
+  it("rewrites the owner's paths in the HMI spec, in any string, and leaves other types' members alone", async () => {
+    const owns = async (prefix: string[]) => (prefix.join(".") === "PLC_PRG.fbA" ? true : prefix.join(".") === "PLC_PRG.fbB" ? false : undefined);
+    const r = await renameHmiPaths(
+      [{ name: "Main", title: "PLC_PRG.fbA.iState shown", widgets: [{ type: "value", value: "PLC_PRG.fbA.iState" }, { type: "value", value: "PLC_PRG.fbB.iState" }, { type: "buttons", items: [{ label: "Ack", variable: "@ack:PLC_PRG.fbA.iState" }] }, { type: "value", value: "GetIt.iState" }, { type: "frame", params: { v: "PLC_PRG.fbA.iState[2]" } }] }],
+      "variable",
+      "iState",
+      "iMode",
+      owns,
+    );
+    expect(r.data).toEqual([{ name: "Main", title: "PLC_PRG.fbA.iMode shown", widgets: [{ type: "value", value: "PLC_PRG.fbA.iMode" }, { type: "value", value: "PLC_PRG.fbB.iState" }, { type: "buttons", items: [{ label: "Ack", variable: "@ack:PLC_PRG.fbA.iMode" }] }, { type: "value", value: "GetIt.iState" }, { type: "frame", params: { v: "PLC_PRG.fbA.iMode[2]" } }] }]);
+    expect(r.unclear).toEqual(["GetIt.iState"]);
+    const pou = await renameHmiPaths({ value: "PLC_PRG.x", other: "PRG_B.PLC_PRG.x", label: "PLC_PRG" }, "pou", "PLC_PRG", "PRG_Main", owns);
+    expect(pou.data).toEqual({ value: "PRG_Main.x", other: "PRG_B.PLC_PRG.x", label: "PLC_PRG" });
+  });
+
+  it("updates hmi.json on a rename; a generated page that still binds the old name is a note, a hand-made one an error", async () => {
+    const dir = tempDir();
+    const hmiFile = join(dir, "X.hmi.json");
+    const visu = (pou: string, id: number, path: string): Ref => ({ access: "Read", pou: `${pou}.Update`, location: `Element ID ${id}`, text: `${path} (Read)` });
+    const spec = { version: 1, screens: [{ name: "Overview", widgets: [{ type: "buttons", items: [{ label: "Go", variable: "PLC_PRG.fbA.iCurrentState" }] }, { type: "value", value: "PLC_PRG.fbB.iCurrentState" }] }], translations: { de: { Go: "Los" } } };
+    writeFileSync(hmiFile, JSON.stringify(spec));
+    const s = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu("Visu_Overview", 8, "PLC_PRG.fbA.iCurrentState")] });
+    const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" }, join(dir, "X.project"));
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toMatch(/HMI: 1 binding\(s\) updated in X\.hmi\.json \(PLC_PRG\.fbA\.iCurrentState -> PLC_PRG\.fbA\.iState\)\. Run hmi_export_codesys: Visu_Overview still binds the old name/);
+    const after = JSON.parse(readFileSync(hmiFile, "utf8"));
+    expect(after.screens[0].widgets[0].items[0].variable).toBe("PLC_PRG.fbA.iState");
+    expect(after.screens[0].widgets[1].value).toBe("PLC_PRG.fbB.iCurrentState");
+    expect(after.translations).toEqual({ de: { Go: "Los" } });
+    // A visualization that isn't one of the spec's pages is changed by hand: still an error.
+    writeFileSync(hmiFile, JSON.stringify(spec));
+    const t = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu("Visu_Hand", 5, "PLC_PRG.fbA.iCurrentState")] });
+    const rt = await rename(t, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" }, join(dir, "X.project"));
+    expect(rt.isError).toBe(true);
+    expect(rt.text).toMatch(/Not changed \(do these by hand\): Visu_Hand \(visualization element 5\)\./);
   });
 
   it("renames a POU in a folder", async () => {

@@ -3,6 +3,8 @@
  * including FBs in compiled libraries (TON, MC_MoveAbsolute, SysFileOpen...),
  * and where a name is read, written or called. See watcher/mcp_lang.py.
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import * as z from "zod/v4";
 import type { ActionResult, RegisterAction } from "../actions.js";
 import type { AppContext } from "../tools.js";
@@ -163,35 +165,82 @@ export class ObjectIndex {
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
 
 /**
+ * The names chained in front of offset `end` of `s` (`GVL_IO.fbA`, `aSt[i].fbX`, `THIS^`), joined
+ * with dots, without indexes and `^`. Undefined when the chain goes through a call result
+ * (`GetFb().x`) or there is no name.
+ */
+function chainBefore(s: string, end: number): string | undefined {
+  const parts: string[] = [];
+  let i = end;
+  const ws = () => {
+    while (i > 0 && /\s/.test(s[i - 1]!)) i--;
+  };
+  for (;;) {
+    ws();
+    while (i > 0 && s[i - 1] === "^") i--, ws();
+    while (i > 0 && s[i - 1] === "]") {
+      let depth = 1;
+      i--;
+      while (i > 0 && depth) {
+        i--;
+        if (s[i] === "]") depth++;
+        else if (s[i] === "[") depth--;
+      }
+      if (depth) return undefined;
+      ws();
+    }
+    if (s[i - 1] === ")") return undefined;
+    const m = /[A-Za-z_][A-Za-z0-9_]*$/.exec(s.slice(0, i));
+    if (!m) return undefined;
+    parts.unshift(m[0]);
+    i -= m[0].length;
+    ws();
+    if (s[i - 1] === "." && s[i - 2] !== ".") {
+      i--;
+      continue;
+    }
+    return parts.join(".");
+  }
+}
+
+/**
  * What stands in front of a use of `name` in an ST text: nothing (`iX`), an instance or object
- * (`fbA.iX`, `GVL_IO.fbA.iX`: `chain` is what comes before the name), or a call it is a named
- * argument of (`fbA(iX := 1)`, possibly over several lines: `chain` is the callee).
+ * (`fbA.iX`, `GVL_IO.fbA.iX`, `aFb[i].iX`, `THIS^.iX`: `chain` is what comes before the name,
+ * indexes and `^` left out), or a call it is a named argument of (`fbA(iX := 1)`, possibly over
+ * several lines: `chain` is the callee; in an initial value `fbA : FB_A := (iX := 1)` the type).
+ * A member or argument without `chain` goes through something that can't be read here
+ * (`GetFb().iX`).
  */
 export function useContext(text: string, line: number, col: number | undefined, name: string): { how: "plain" | "member" | "argument"; chain?: string } | undefined {
-  const lines = text.split(/\r?\n/);
+  const lines = blankComments(text).split(/\r?\n/);
   const l = lines[line - 1];
   if (l === undefined) return undefined;
   const re = word(name);
   re.lastIndex = Math.max(0, (col ?? 1) - 1);
   const m = re.exec(l);
   if (!m) return undefined;
-  const before = l.slice(0, m.index);
-  const member = new RegExp(`(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*\\.\\s*$`).exec(before);
-  if (member) return { how: "member", chain: member[1]!.replace(/\s+/g, "") };
-  // Through an array element or a call result (afb[i].iX, GetFb().iX): a member, but of what can't be read here.
-  if (/[\])]\s*\.\s*$/.test(before)) return { how: "member" };
-  if (/^\s*(:=|=>)/.test(l.slice(m.index + m[0].length))) {
+  const flat = lines.join("\n");
+  const offset = lines.slice(0, line - 1).reduce((s, x) => s + x.length + 1, 0) + m.index;
+  let i = offset;
+  while (i > 0 && /\s/.test(flat[i - 1]!)) i--;
+  // One dot in front: a member ('..' is a range, ARRAY[0..c_iMax]).
+  if (flat[i - 1] === "." && flat[i - 2] !== ".") {
+    const chain = chainBefore(flat, i - 1);
+    return { how: "member", ...(chain ? { chain } : {}) };
+  }
+  if (/^\s*(:=|=>)/.test(flat.slice(offset + m[0].length))) {
     // Inside a call? Walk back to the unmatched '(' (a ';' first means it's a statement).
-    const offset = lines.slice(0, line - 1).reduce((s, x) => s + x.length + 1, 0) + m.index;
-    const flat = lines.join("\n");
     let depth = 0;
-    for (let i = offset - 1; i >= 0; i--) {
-      const ch = flat[i];
+    for (let k = offset - 1; k >= 0; k--) {
+      const ch = flat[k];
       if (ch === ")") depth++;
       else if (ch === "(") {
         if (depth === 0) {
-          const callee = new RegExp(`(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*$`).exec(flat.slice(0, i));
-          return { how: "argument", ...(callee ? { chain: callee[1]!.replace(/\s+/g, "") } : {}) };
+          const head = flat.slice(0, k);
+          const init = new RegExp(`:\\s*(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*:=\\s*$`).exec(head);
+          if (init) return { how: "argument", chain: init[1]!.replace(/\s+/g, "") };
+          const callee = chainBefore(flat, k);
+          return { how: "argument", ...(callee ? { chain: callee } : {}) };
         }
         depth--;
       } else if (ch === ";" && depth === 0) break;
@@ -255,6 +304,59 @@ export function memberChain(text: string): string[] {
   return text.replace(/\[[^\]]*\]/g, "").split(".").map((s) => s.trim()).filter(Boolean);
 }
 
+/**
+ * Every dotted variable path in the strings of an HMI spec ('PLC_PRG.fbA.iX', 'GVL_IO.aMeas[0].wConf',
+ * also inside a longer string) with the renamed name in it, rewritten: for a POU or GVL its first
+ * part; for a variable a later part when `owns` says the parts before it lead to the owner
+ * (undefined: can't tell, listed in `unclear` and left as it is). Returns a changed copy.
+ */
+export async function renameHmiPaths(
+  data: unknown,
+  kind: "variable" | "pou",
+  oldName: string,
+  newName: string,
+  owns: (prefix: string[]) => Promise<boolean | undefined>,
+): Promise<{ data: unknown; changed: { from: string; to: string }[]; unclear: string[] }> {
+  const changed: { from: string; to: string }[] = [];
+  const unclear: string[] = [];
+  const old = oldName.toLowerCase();
+  const path = /(?<![A-Za-z0-9_.#])[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?)+/g;
+  const one = async (p: string): Promise<string> => {
+    const segs = [...p.matchAll(/([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?/g)].map((m) => ({ name: m[1]!, index: m[2] ?? "" }));
+    let hit = false;
+    for (let i = 0; i < segs.length; i++) {
+      if (segs[i]!.name.toLowerCase() !== old) continue;
+      const yes = kind === "pou" ? i === 0 : i > 0 ? await owns(segs.slice(0, i).map((s) => s.name)) : false;
+      if (yes === undefined) unclear.push(p);
+      else if (yes) (segs[i]!.name = newName), (hit = true);
+    }
+    if (!hit) return p;
+    const to = segs.map((s) => s.name + s.index).join(".");
+    changed.push({ from: p, to });
+    return to;
+  };
+  const walk = async (v: unknown): Promise<unknown> => {
+    if (typeof v === "string") {
+      if (!v.toLowerCase().includes(old)) return v;
+      let out = "";
+      let last = 0;
+      for (const m of v.matchAll(path)) {
+        out += v.slice(last, m.index) + (await one(m[0]));
+        last = m.index + m[0].length;
+      }
+      return out + v.slice(last);
+    }
+    if (Array.isArray(v)) return Promise.all(v.map(walk));
+    if (v && typeof v === "object") {
+      const o: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v)) o[k] = await walk(x);
+      return o;
+    }
+    return v;
+  };
+  return { data: await walk(data), changed, unclear };
+}
+
 /** A task's event with a renamed variable (`GVL_X.xTrigger`) or a renamed GVL/program (`GVL_X.`); undefined when it doesn't name it. */
 export function renamedEvent(event: string, kind: "variable" | "pou", owner: string, oldName: string, newName: string, bare: boolean): string | undefined {
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -310,7 +412,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     "rename_symbol",
     {
       description:
-        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU or GVL that declares it; when other objects declare a variable of the same name, only the owner's is renamed (its own uses, and uses through an instance of it). kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
+        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. The HMI screens (hmi.json) get the new name too; a page hmi_export_codesys made still binds the old one until you run hmi_export_codesys again. An error when something couldn't be changed. Compile afterwards. Graphical bodies and hand-made visualizations that need changes are reported, not changed.",
       inputSchema: z.object({
         kind: z.enum(["variable", "pou"]),
         owner: z.string().describe("POU or GVL that declares the variable, or the POU to rename, e.g. 'FB_Pump' or 'Folder1/FB_Pump'"),
@@ -341,32 +443,31 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
         const ioRefs = ioList.length;
         const eventRefs = refs.filter(isEvent).length;
         refs = refs.filter((x) => !isIo(x) && !isEvent(x));
-        const inOwner = (key: string) => key === ownerKey || key.startsWith(`${ownerKey}.`);
         const keyOfRef = (x: Ref) => {
           const n = index.find(x.pou);
           return n ? index.key(n) : x.pou.toLowerCase();
         };
 
-        // The objects to read: where the references are (and, to tell variables of the same name apart, their parents and the GVLs).
-        let shared = false;
+        const declKeys = [...new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef))];
         if (kind === "variable") {
-          const declKeys = [...new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef))];
           if (!declKeys.includes(ownerKey)) throw new Error(`${oldName} is not declared in ${owner}${declKeys.length ? ` (it is in ${declKeys.join(", ")})` : ""}.`);
-          shared = declKeys.length > 1;
         } else {
           // Only the type name's own uses: declarations of instances (Type) and calls of functions or programs.
           refs = refs.filter((x) => x.text.toLowerCase().startsWith(oldName.toLowerCase()));
         }
+
+        // The objects to read: where the references are, and for a variable the objects those are part of (the FB of a method).
         const pathOf = (x: Ref) => index.find(x.pou)?.path;
-        const wanted = new Set<string>();
+        const parentKey = (key: string) => key.split(".").slice(0, -1).join(".");
+        const wanted = new Set<string>([ownerNode.path]);
         for (const x of refs) {
           const p = pathOf(x);
           if (p) wanted.add(p);
-        }
-        wanted.add(ownerNode.path);
-        if (shared) {
-          for (const p of [...wanted]) if (p.includes("/")) wanted.add(p.split("/").slice(0, -1).join("/"));
-          for (const n of tree.nodes) if (n.kind === "gvl") wanted.add(n.path);
+          if (kind === "variable")
+            for (let k = parentKey(keyOfRef(x)); k; k = parentKey(k)) {
+              const n = index.byKey.get(k)?.[0];
+              if (n) wanted.add(n.path);
+            }
         }
         const objs = (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: [...wanted] })).objects;
         const textOf = new Map(objs.map((o) => [o.path.toLowerCase(), o] as const));
@@ -374,55 +475,145 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           const n = index.byKey.get(key)?.[0];
           return n ? textOf.get(n.path.toLowerCase()) : undefined;
         };
+        const readKeys = async (keys: string[]) => {
+          const need = [...new Set(keys.map((k) => index.byKey.get(k)?.[0]?.path).filter((p): p is string => !!p && !textOf.has(p.toLowerCase())))];
+          if (need.length) for (const o of (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: need })).objects) textOf.set(o.path.toLowerCase(), o);
+        };
 
-        // With variables of the same name elsewhere: keep the owner's uses only.
-        const unclear: string[] = [];
-        if (shared) {
-          const gvls = tree.nodes.filter((n) => n.kind === "gvl").map((n) => n.name.toLowerCase());
-          const ownerType = ownerName.toLowerCase();
-          /** Whether a chain in front of the name ('fbA', 'GVL_IO.fbA', 'GVL_IO') leads to the owner; undefined when that can't be told. */
-          const leadsToOwner = (chain: string, key: string): boolean | undefined => {
-            const parts = chain.split(".");
-            if (parts.length === 1 && parts[0]!.toLowerCase() === ownerType) return true; // GVL_IO.x, PRG_A.x
-            const lookIn: (ReadObject | undefined)[] = [];
-            let variable = parts[parts.length - 1]!;
-            if (parts.length === 1) {
-              lookIn.push(objectByKey(key), objectByKey(key.split(".").slice(0, -1).join(".")), ...gvls.map((g) => objectByKey(g)));
-            } else if (parts.length === 2) {
-              lookIn.push(objectByKey(parts[0]!.toLowerCase()));
-            } else return undefined;
-            for (const o of lookIn) {
-              const t = o?.declaration ? declaredType(o.declaration, variable) : undefined;
-              if (t) return t === ownerType;
+        // Keep the owner's uses only, also inside the owner: other variables, struct members,
+        // library FB parameters, enum literals and global names can have the same name.
+        /** For a full path (an HMI binding): whether its parts lead to the owner; undefined when that can't be told. */
+        let ownsPath: (prefix: string[]) => Promise<boolean | undefined> = async () => undefined;
+        if (kind === "variable") {
+          const declOf = async (key: string) => {
+            await readKeys([key]);
+            return objectByKey(key)?.declaration;
+          };
+          /** A type name -> its object key; null for a type outside the project (a library's, elementary). */
+          const typeKey = (t: string) => (index.byKey.has(t) ? t : null);
+          /** The project type a type extends (FB_B EXTENDS FB_A, ST_B EXTENDS ST_A), undefined when none. */
+          const baseOf = async (key: string): Promise<string | undefined> => {
+            const d = await declOf(key);
+            if (!d) return undefined;
+            const text = blankComments(d);
+            const body = /^\s*(?:VAR\w*|STRUCT|UNION)\b/im.exec(text);
+            const m = new RegExp(`\\bEXTENDS\\s+(${IDENT}(?:\\s*\\.\\s*${IDENT})*)`, "i").exec(body ? text.slice(0, body.index) : text);
+            return m ? (typeKey(m[1]!.split(".").pop()!.trim().toLowerCase()) ?? undefined) : undefined;
+          };
+          const ownerOrDerived = async (key: string) => {
+            for (let k: string | undefined = key, n = 0; k && n < 16; k = await baseOf(k), n++) if (k === ownerKey) return true;
+            return false;
+          };
+          /** The type of a member of a project type (or of its bases): a variable's type, or the member itself for a method or action. */
+          const memberOf = async (key: string, member: string): Promise<string | null | undefined> => {
+            for (let k: string | undefined = key, n = 0; k && n < 16; k = await baseOf(k), n++) {
+              const d = await declOf(k);
+              const t = d ? declaredType(d, member) : undefined;
+              if (t) return typeKey(t);
+              if (index.byKey.has(`${k}.${member.toLowerCase()}`)) return `${k}.${member.toLowerCase()}`;
             }
-            // A qualifier naming another object (GVL_Other.x, PRG_B.x) isn't the owner.
-            if (parts.length === 1 && index.byKey.has(parts[0]!.toLowerCase())) return false;
             return undefined;
           };
-          const declarers = new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef));
-          refs = refs.filter((x) => {
+          const gvlKeys = tree.nodes.filter((n) => n.kind === "gvl").map((n) => index.key(n));
+          /**
+           * The type a chain in front of the name leads to, seen from object `at`: a project
+           * object's key, null for something outside the project (a library type or enum, a
+           * device, a library FB instance), undefined when that can't be told.
+           */
+          const resolve = async (chain: string, at: string): Promise<string | null | undefined> => {
+            const [first, ...rest] = chain.split(".");
+            const f = first!.toLowerCase();
+            const root = at.split(".")[0]!;
+            let t: string | null | undefined;
+            if (f === "this") t = index.byKey.has(root) ? root : undefined;
+            else if (f === "super") t = await baseOf(root);
+            else {
+              let found = false;
+              // A variable of the object, of the objects it is part of, of their bases, of a GVL.
+              for (let k = at; k && !found; k = parentKey(k)) {
+                const d = await declOf(k);
+                const dt = d ? declaredType(d, first!) : undefined;
+                if (dt) (t = typeKey(dt)), (found = true);
+              }
+              const base = found ? undefined : await baseOf(root);
+              if (base) {
+                const mt = await memberOf(base, first!);
+                if (mt !== undefined) (t = mt), (found = true);
+              }
+              if (!found) {
+                await readKeys(gvlKeys);
+                for (const g of gvlKeys) {
+                  const d = objectByKey(g)?.declaration;
+                  const dt = d ? declaredType(d, first!) : undefined;
+                  if (dt) {
+                    (t = typeKey(dt)), (found = true);
+                    break;
+                  }
+                }
+              }
+              // Else an object of the project (GVL_IO.x, PRG_A.x, E_Mode.x, a function), or a name from outside it (SMC_COORD_SYSTEM.MCS, a device).
+              if (!found) t = index.byKey.has(f) ? f : null;
+            }
+            for (const p of rest) {
+              if (!t) return t;
+              t = await memberOf(t, p);
+            }
+            return t;
+          };
+          ownsPath = async (prefix) => {
+            const t = await resolve(prefix.join("."), "");
+            return t === null ? false : t === undefined ? undefined : ownerOrDerived(t);
+          };
+          const declarers = new Set(declKeys);
+          /** Whose variable an unqualified use in object `key` is: the closest declaration, through the objects it is part of and their bases. */
+          const plainIsOwners = async (key: string) => {
+            for (let k = key; k; k = parentKey(k)) {
+              if (k === ownerKey) return true;
+              if (declarers.has(k)) return false;
+            }
+            for (let k = await baseOf(key.split(".")[0]!), n = 0; k && n < 16; k = await baseOf(k), n++) {
+              if (k === ownerKey) return true;
+              if (declarers.has(k)) return false;
+            }
+            return ownerNode.kind === "gvl";
+          };
+          const unclear: string[] = [];
+          const kept: Ref[] = [];
+          for (const x of refs) {
             const key = keyOfRef(x);
-            if (inOwner(key)) return true;
             const loc = parseLocation(x.location);
             const o = objectByKey(key);
             const text = loc && o ? (loc.part === "declaration" ? o.declaration : o.implementation) : undefined;
-            const use = loc && text !== undefined ? useContext(text, loc.line, loc.col, oldName) : undefined;
-            if (!use) {
-              unclear.push(`${x.pou} ${x.location} ${x.text}`.trim());
-              return false;
+            if (!loc) {
+              // A visualization element ('Visu_Main.Update', 'Element ID 8') names the full path it binds ('PLC_PRG.fbA.iX'):
+              // reported below as not changed, unless the path leads to another type's member.
+              const parts = memberChain(x.text.replace(/\s*\([^()]*\)\s*$/, ""));
+              if (parts.length > 1 && parts[parts.length - 1]!.toLowerCase() === oldName.toLowerCase()) {
+                const t = await resolve(parts.slice(0, -1).join("."), "");
+                if (typeof t === "string" && !(await ownerOrDerived(t))) continue;
+              }
+              kept.push(x);
+              continue;
             }
-            if (use.how === "plain") {
-              // Unqualified: the object's own variable, or (for a GVL owner) the owner's, unless the object declares one itself.
-              return ownerNode.kind === "gvl" && !declarers.has(key) && !declarers.has(key.split(".")[0]!);
+            if (text === undefined) {
+              // No ST text to look at (a graphical body, an object not in the tree): reported below, unless it is clearly another variable.
+              let other = false;
+              for (let k = key; k && k !== ownerKey && !other; k = parentKey(k)) other = declarers.has(k);
+              if (!other) kept.push(x);
+              continue;
             }
-            const yes = use.chain ? leadsToOwner(use.chain, key) : undefined;
-            if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`);
-            return yes === true;
-          });
+            const use = useContext(text, loc.line, loc.col, oldName);
+            // Another object's declaration of the name (a variable, struct member, enum value 'MCS := 1') is its own.
+            if (/^declaration$/i.test(x.access) && key !== ownerKey && !use?.chain) continue;
+            const yes =!use ? undefined : use.how === "plain" ? await plainIsOwners(key) : use.chain ? await resolve(use.chain, key).then((t) => (t === null ? false : t === undefined ? undefined : ownerOrDerived(t))) : undefined;
+            if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`.replace(/:\s*$/, ""));
+            else if (yes) kept.push(x);
+          }
           if (unclear.length)
             throw new Error(
-              `Other objects declare ${oldName} too, and these uses can't be told apart (nothing was changed):\n${unclear.map((u) => `- ${u}`).join("\n")}\nRename ${owner}.${oldName} by hand with write_object, or rename the others first.`,
+              `These uses of ${oldName} can't be told apart from ${owner}.${oldName} (nothing was changed):\n${unclear.map((u) => `- ${u}`).join("\n")}\nRename them by hand with write_object, or rename what they go through first.`,
             );
+          refs = kept;
         }
 
         // A constant used in type bounds (ARRAY[0..c_iMax - 1], STRING(c_iLen)): CODESYS's
@@ -452,9 +643,18 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
 
         const byObj = new Map<string, { declaration: Spot[]; implementation: Spot[] }>();
         const skipped: string[] = [];
+        // Uses without a line (visualization elements): this rename can't change them, and the build fails until they are.
+        const noLine = new Map<string, string[]>();
         for (const x of refs) {
           const loc = parseLocation(x.location);
-          if (!loc) continue;
+          if (!loc) {
+            const obj = x.pou.replace(/\.Update$/i, "");
+            const at = x.location.replace(/^Element ID\s*/i, "").trim();
+            const seen = noLine.get(obj) ?? [];
+            if (at && !seen.includes(at)) seen.push(at);
+            noLine.set(obj, seen);
+            continue;
+          }
           const path = pathOf(x);
           if (!path) {
             skipped.push(`${x.pou} (not found in the project tree)`);
@@ -464,6 +664,35 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           e[loc.part].push({ line: loc.line, ...(loc.col ? { col: loc.col } : {}) });
           byObj.set(path, e);
         }
+        // The HMI spec (<project>.hmi.json) binds variables by their full path: the owner's are
+        // rewritten, so hmi_export_codesys builds its pages with the new name.
+        let hmi = "";
+        const hmiScreens: string[] = [];
+        const hmiFile = ctx.hmi?.file();
+        if (hmiFile && existsSync(hmiFile)) {
+          try {
+            const spec = JSON.parse(readFileSync(hmiFile, "utf8")) as { screens?: { name?: unknown }[] };
+            for (const s of spec.screens ?? []) if (typeof s?.name === "string") hmiScreens.push(s.name.toLowerCase());
+            const r = await renameHmiPaths(spec.screens ?? [], kind, oldName, newName, ownsPath);
+            if (r.changed.length) {
+              writeFileSync(hmiFile, `${JSON.stringify({ ...spec, screens: r.data }, null, 2)}\n`, "utf8");
+              const pairs = [...new Set(r.changed.map((c) => `${c.from} -> ${c.to}`))];
+              hmi = `HMI: ${r.changed.length} binding(s) updated in ${basename(hmiFile)} (${pairs.slice(0, 6).join("; ")}${pairs.length > 6 ? "; ..." : ""}).`;
+            }
+            if (r.unclear.length) skipped.push(`${basename(hmiFile)}: ${[...new Set(r.unclear)].join(", ")} (can't tell whose ${oldName} it is)`);
+          } catch (e) {
+            skipped.push(`${basename(hmiFile)} (${(e as Error).message})`);
+          }
+        }
+        // A page hmi_export_codesys makes (Visu_<screen>, Dlg_<screen>_<tag>) is rebuilt from the spec; any other visualization is changed by hand.
+        const generated = (obj: string) => hmiScreens.some((s) => obj.toLowerCase() === `visu_${s}` || obj.toLowerCase().startsWith(`dlg_${s}_`));
+        const rebuild: string[] = [];
+        for (const [obj, ids] of noLine) {
+          const where = `${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`;
+          if (generated(obj)) rebuild.push(obj);
+          else skipped.push(where);
+        }
+        if (rebuild.length) hmi = `${hmi ? `${hmi} ` : ""}Run hmi_export_codesys: ${rebuild.join(", ")} still bind${rebuild.length === 1 ? "s" : ""} the old name, and the build fails until the HMI is rebuilt.`;
         if (kind === "pou") {
           const e = byObj.get(ownerNode.path) ?? { declaration: [], implementation: [] };
           e.declaration.push({ line: 1 });
@@ -582,6 +811,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           `Renamed ${kind === "pou" ? ownerNode.path : `${ownerNode.path}.${oldName}`} to ${newName}: ${count} occurrence(s) in ${changed.length} object(s) (${changed.join(", ")}).`,
           io,
           events,
+          hmi,
           skipped.length ? `Not changed (do these by hand): ${skipped.join(", ")}.` : "",
           "Compile to check.",
         ]
