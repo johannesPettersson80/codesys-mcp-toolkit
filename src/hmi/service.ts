@@ -4,7 +4,7 @@
  * a headless Edge or Chrome for the model to look at.
  */
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -305,6 +305,38 @@ export function findBrowser(): string | undefined {
   return cands.find((c) => existsSync(c));
 }
 
+/**
+ * Removes a headless browser's temporary folder. The browser's helper processes (the crash
+ * handler) can hold a file in its profile for a moment after it exits (EBUSY on Windows), so this
+ * retries briefly and never fails the result it was made for: a folder left in %TEMP% is harmless.
+ */
+function removeBrowserDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    /* left for the system's temp cleanup */
+  }
+}
+
+/**
+ * Runs a headless browser that writes `out`, and waits for the file. Edge 158 hands the job to
+ * another process and exits at once (about 100 ms), and the file appears a second later, so the
+ * file is waited for after the exit too, until its size stops changing or `timeoutMs` has passed.
+ */
+export async function runBrowser(browser: string, args: string[], out: string, timeoutMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const err = await new Promise<Error | null>((resolve) => execFile(browser, args, { timeout: timeoutMs, windowsHide: true }, (e) => resolve(e)));
+  let size = -1;
+  while (Date.now() < deadline) {
+    const now = existsSync(out) ? statSync(out).size : -1;
+    if (now > 0 && now === size) return;
+    size = now;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (existsSync(out) && statSync(out).size > 0) return;
+  throw err ?? new Error(`the browser wrote no ${what}`);
+}
+
 /** Prints a page to PDF with a headless browser (the page sets its paper size with CSS @page); returns the PDF bytes. */
 export async function printPdf(html: string, browser = findBrowser()): Promise<Buffer> {
   if (!browser) throw new Error("No Edge or Chrome found to print a PDF.");
@@ -313,17 +345,16 @@ export async function printPdf(html: string, browser = findBrowser()): Promise<B
     const page = join(dir, "page.html");
     const pdf = join(dir, "page.pdf");
     writeFileSync(page, html, "utf8");
-    await new Promise<void>((resolve, reject) => {
-      execFile(
-        browser,
-        ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, "profile")}`, "--no-pdf-header-footer", "--virtual-time-budget=4000", `--print-to-pdf=${pdf}`, `file:///${page.replace(/\\/g, "/")}`],
-        { timeout: 40_000, windowsHide: true },
-        (err) => (existsSync(pdf) ? resolve() : reject(err ?? new Error("the browser wrote no PDF"))),
-      );
-    });
+    await runBrowser(
+      browser,
+      ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, "profile")}`, "--no-pdf-header-footer", "--virtual-time-budget=4000", `--print-to-pdf=${pdf}`, `file:///${page.replace(/\\/g, "/")}`],
+      pdf,
+      40_000,
+      "PDF",
+    );
     return readFileSync(pdf);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeBrowserDir(dir);
   }
 }
 
@@ -339,14 +370,13 @@ export async function screenshot(html: string, browser = findBrowser(), size: { 
     let last: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            browser,
-            ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, `profile${attempt}`)}`, `--window-size=${size.w},${size.h}`, "--virtual-time-budget=4000", `--screenshot=${png}`, `file:///${page.replace(/\\/g, "/")}`],
-            { timeout: 25_000, windowsHide: true },
-            (err) => (existsSync(png) ? resolve() : reject(err ?? new Error("the browser wrote no screenshot"))),
-          );
-        });
+        await runBrowser(
+          browser,
+          ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, `profile${attempt}`)}`, `--window-size=${size.w},${size.h}`, "--virtual-time-budget=4000", `--screenshot=${png}`, `file:///${page.replace(/\\/g, "/")}`],
+          png,
+          25_000,
+          "screenshot",
+        );
         return readFileSync(png);
       } catch (e) {
         last = e;
@@ -354,6 +384,6 @@ export async function screenshot(html: string, browser = findBrowser(), size: { 
     }
     throw last instanceof Error ? last : new Error("the browser wrote no screenshot");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeBrowserDir(dir);
   }
 }

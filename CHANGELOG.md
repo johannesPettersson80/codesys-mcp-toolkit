@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `hmi_screenshot`, `hmi_pid` (PDF and PNG) and the symbol sheet failed with "the browser wrote
+  no screenshot" on Edge 158: it hands the job to another process and exits at once, and the
+  file appears about a second later. The toolkit now waits for the file after the browser exits.
+  Removing the browser's temporary folder no longer fails a finished screenshot when a helper
+  process still holds a file in it (EBUSY).
+
 ## [2.14.0] - 2026-12-01
 
 ### Added
