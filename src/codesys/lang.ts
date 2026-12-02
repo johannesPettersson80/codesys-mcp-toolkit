@@ -163,35 +163,82 @@ export class ObjectIndex {
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
 
 /**
+ * The names chained in front of offset `end` of `s` (`GVL_IO.fbA`, `aSt[i].fbX`, `THIS^`), joined
+ * with dots, without indexes and `^`. Undefined when the chain goes through a call result
+ * (`GetFb().x`) or there is no name.
+ */
+function chainBefore(s: string, end: number): string | undefined {
+  const parts: string[] = [];
+  let i = end;
+  const ws = () => {
+    while (i > 0 && /\s/.test(s[i - 1]!)) i--;
+  };
+  for (;;) {
+    ws();
+    while (i > 0 && s[i - 1] === "^") i--, ws();
+    while (i > 0 && s[i - 1] === "]") {
+      let depth = 1;
+      i--;
+      while (i > 0 && depth) {
+        i--;
+        if (s[i] === "]") depth++;
+        else if (s[i] === "[") depth--;
+      }
+      if (depth) return undefined;
+      ws();
+    }
+    if (s[i - 1] === ")") return undefined;
+    const m = /[A-Za-z_][A-Za-z0-9_]*$/.exec(s.slice(0, i));
+    if (!m) return undefined;
+    parts.unshift(m[0]);
+    i -= m[0].length;
+    ws();
+    if (s[i - 1] === "." && s[i - 2] !== ".") {
+      i--;
+      continue;
+    }
+    return parts.join(".");
+  }
+}
+
+/**
  * What stands in front of a use of `name` in an ST text: nothing (`iX`), an instance or object
- * (`fbA.iX`, `GVL_IO.fbA.iX`: `chain` is what comes before the name), or a call it is a named
- * argument of (`fbA(iX := 1)`, possibly over several lines: `chain` is the callee).
+ * (`fbA.iX`, `GVL_IO.fbA.iX`, `aFb[i].iX`, `THIS^.iX`: `chain` is what comes before the name,
+ * indexes and `^` left out), or a call it is a named argument of (`fbA(iX := 1)`, possibly over
+ * several lines: `chain` is the callee; in an initial value `fbA : FB_A := (iX := 1)` the type).
+ * A member or argument without `chain` goes through something that can't be read here
+ * (`GetFb().iX`).
  */
 export function useContext(text: string, line: number, col: number | undefined, name: string): { how: "plain" | "member" | "argument"; chain?: string } | undefined {
-  const lines = text.split(/\r?\n/);
+  const lines = blankComments(text).split(/\r?\n/);
   const l = lines[line - 1];
   if (l === undefined) return undefined;
   const re = word(name);
   re.lastIndex = Math.max(0, (col ?? 1) - 1);
   const m = re.exec(l);
   if (!m) return undefined;
-  const before = l.slice(0, m.index);
-  const member = new RegExp(`(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*\\.\\s*$`).exec(before);
-  if (member) return { how: "member", chain: member[1]!.replace(/\s+/g, "") };
-  // Through an array element or a call result (afb[i].iX, GetFb().iX): a member, but of what can't be read here.
-  if (/[\])]\s*\.\s*$/.test(before)) return { how: "member" };
-  if (/^\s*(:=|=>)/.test(l.slice(m.index + m[0].length))) {
+  const flat = lines.join("\n");
+  const offset = lines.slice(0, line - 1).reduce((s, x) => s + x.length + 1, 0) + m.index;
+  let i = offset;
+  while (i > 0 && /\s/.test(flat[i - 1]!)) i--;
+  // One dot in front: a member ('..' is a range, ARRAY[0..c_iMax]).
+  if (flat[i - 1] === "." && flat[i - 2] !== ".") {
+    const chain = chainBefore(flat, i - 1);
+    return { how: "member", ...(chain ? { chain } : {}) };
+  }
+  if (/^\s*(:=|=>)/.test(flat.slice(offset + m[0].length))) {
     // Inside a call? Walk back to the unmatched '(' (a ';' first means it's a statement).
-    const offset = lines.slice(0, line - 1).reduce((s, x) => s + x.length + 1, 0) + m.index;
-    const flat = lines.join("\n");
     let depth = 0;
-    for (let i = offset - 1; i >= 0; i--) {
-      const ch = flat[i];
+    for (let k = offset - 1; k >= 0; k--) {
+      const ch = flat[k];
       if (ch === ")") depth++;
       else if (ch === "(") {
         if (depth === 0) {
-          const callee = new RegExp(`(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*$`).exec(flat.slice(0, i));
-          return { how: "argument", ...(callee ? { chain: callee[1]!.replace(/\s+/g, "") } : {}) };
+          const head = flat.slice(0, k);
+          const init = new RegExp(`:\\s*(${IDENT}(?:\\s*\\.\\s*${IDENT})*)\\s*:=\\s*$`).exec(head);
+          if (init) return { how: "argument", chain: init[1]!.replace(/\s+/g, "") };
+          const callee = chainBefore(flat, k);
+          return { how: "argument", ...(callee ? { chain: callee } : {}) };
         }
         depth--;
       } else if (ch === ";" && depth === 0) break;
@@ -284,7 +331,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     "rename_symbol",
     {
       description:
-        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU or GVL that declares it; when other objects declare a variable of the same name, only the owner's is renamed (its own uses, and uses through an instance of it). kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
+        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
       inputSchema: z.object({
         kind: z.enum(["variable", "pou"]),
         owner: z.string().describe("POU or GVL that declares the variable, or the POU to rename, e.g. 'FB_Pump' or 'Folder1/FB_Pump'"),
@@ -313,32 +360,31 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
         const ioRefs = ioList.length;
         const eventRefs = refs.filter(isEvent).length;
         refs = refs.filter((x) => !isIo(x) && !isEvent(x));
-        const inOwner = (key: string) => key === ownerKey || key.startsWith(`${ownerKey}.`);
         const keyOfRef = (x: Ref) => {
           const n = index.find(x.pou);
           return n ? index.key(n) : x.pou.toLowerCase();
         };
 
-        // The objects to read: where the references are (and, to tell variables of the same name apart, their parents and the GVLs).
-        let shared = false;
+        const declKeys = [...new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef))];
         if (kind === "variable") {
-          const declKeys = [...new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef))];
           if (!declKeys.includes(ownerKey)) throw new Error(`${oldName} is not declared in ${owner}${declKeys.length ? ` (it is in ${declKeys.join(", ")})` : ""}.`);
-          shared = declKeys.length > 1;
         } else {
           // Only the type name's own uses: declarations of instances (Type) and calls of functions or programs.
           refs = refs.filter((x) => x.text.toLowerCase().startsWith(oldName.toLowerCase()));
         }
+
+        // The objects to read: where the references are, and for a variable the objects those are part of (the FB of a method).
         const pathOf = (x: Ref) => index.find(x.pou)?.path;
-        const wanted = new Set<string>();
+        const parentKey = (key: string) => key.split(".").slice(0, -1).join(".");
+        const wanted = new Set<string>([ownerNode.path]);
         for (const x of refs) {
           const p = pathOf(x);
           if (p) wanted.add(p);
-        }
-        wanted.add(ownerNode.path);
-        if (shared) {
-          for (const p of [...wanted]) if (p.includes("/")) wanted.add(p.split("/").slice(0, -1).join("/"));
-          for (const n of tree.nodes) if (n.kind === "gvl") wanted.add(n.path);
+          if (kind === "variable")
+            for (let k = parentKey(keyOfRef(x)); k; k = parentKey(k)) {
+              const n = index.byKey.get(k)?.[0];
+              if (n) wanted.add(n.path);
+            }
         }
         const objs = (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: [...wanted] })).objects;
         const textOf = new Map(objs.map((o) => [o.path.toLowerCase(), o] as const));
@@ -346,55 +392,126 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           const n = index.byKey.get(key)?.[0];
           return n ? textOf.get(n.path.toLowerCase()) : undefined;
         };
+        const readKeys = async (keys: string[]) => {
+          const need = [...new Set(keys.map((k) => index.byKey.get(k)?.[0]?.path).filter((p): p is string => !!p && !textOf.has(p.toLowerCase())))];
+          if (need.length) for (const o of (await b.call<{ objects: ReadObject[] }>("objects.read", { paths: need })).objects) textOf.set(o.path.toLowerCase(), o);
+        };
 
-        // With variables of the same name elsewhere: keep the owner's uses only.
-        const unclear: string[] = [];
-        if (shared) {
-          const gvls = tree.nodes.filter((n) => n.kind === "gvl").map((n) => n.name.toLowerCase());
-          const ownerType = ownerName.toLowerCase();
-          /** Whether a chain in front of the name ('fbA', 'GVL_IO.fbA', 'GVL_IO') leads to the owner; undefined when that can't be told. */
-          const leadsToOwner = (chain: string, key: string): boolean | undefined => {
-            const parts = chain.split(".");
-            if (parts.length === 1 && parts[0]!.toLowerCase() === ownerType) return true; // GVL_IO.x, PRG_A.x
-            const lookIn: (ReadObject | undefined)[] = [];
-            let variable = parts[parts.length - 1]!;
-            if (parts.length === 1) {
-              lookIn.push(objectByKey(key), objectByKey(key.split(".").slice(0, -1).join(".")), ...gvls.map((g) => objectByKey(g)));
-            } else if (parts.length === 2) {
-              lookIn.push(objectByKey(parts[0]!.toLowerCase()));
-            } else return undefined;
-            for (const o of lookIn) {
-              const t = o?.declaration ? declaredType(o.declaration, variable) : undefined;
-              if (t) return t === ownerType;
+        // Keep the owner's uses only, also inside the owner: other variables, struct members,
+        // library FB parameters, enum literals and global names can have the same name.
+        if (kind === "variable") {
+          const declOf = async (key: string) => {
+            await readKeys([key]);
+            return objectByKey(key)?.declaration;
+          };
+          /** A type name -> its object key; null for a type outside the project (a library's, elementary). */
+          const typeKey = (t: string) => (index.byKey.has(t) ? t : null);
+          /** The project type a type extends (FB_B EXTENDS FB_A, ST_B EXTENDS ST_A), undefined when none. */
+          const baseOf = async (key: string): Promise<string | undefined> => {
+            const d = await declOf(key);
+            if (!d) return undefined;
+            const text = blankComments(d);
+            const body = /^\s*(?:VAR\w*|STRUCT|UNION)\b/im.exec(text);
+            const m = new RegExp(`\\bEXTENDS\\s+(${IDENT}(?:\\s*\\.\\s*${IDENT})*)`, "i").exec(body ? text.slice(0, body.index) : text);
+            return m ? (typeKey(m[1]!.split(".").pop()!.trim().toLowerCase()) ?? undefined) : undefined;
+          };
+          const ownerOrDerived = async (key: string) => {
+            for (let k: string | undefined = key, n = 0; k && n < 16; k = await baseOf(k), n++) if (k === ownerKey) return true;
+            return false;
+          };
+          /** The type of a member of a project type (or of its bases): a variable's type, or the member itself for a method or action. */
+          const memberOf = async (key: string, member: string): Promise<string | null | undefined> => {
+            for (let k: string | undefined = key, n = 0; k && n < 16; k = await baseOf(k), n++) {
+              const d = await declOf(k);
+              const t = d ? declaredType(d, member) : undefined;
+              if (t) return typeKey(t);
+              if (index.byKey.has(`${k}.${member.toLowerCase()}`)) return `${k}.${member.toLowerCase()}`;
             }
-            // A qualifier naming another object (GVL_Other.x, PRG_B.x) isn't the owner.
-            if (parts.length === 1 && index.byKey.has(parts[0]!.toLowerCase())) return false;
             return undefined;
           };
-          const declarers = new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef));
-          refs = refs.filter((x) => {
+          const gvlKeys = tree.nodes.filter((n) => n.kind === "gvl").map((n) => index.key(n));
+          /**
+           * The type a chain in front of the name leads to, seen from object `at`: a project
+           * object's key, null for something outside the project (a library type or enum, a
+           * device, a library FB instance), undefined when that can't be told.
+           */
+          const resolve = async (chain: string, at: string): Promise<string | null | undefined> => {
+            const [first, ...rest] = chain.split(".");
+            const f = first!.toLowerCase();
+            const root = at.split(".")[0]!;
+            let t: string | null | undefined;
+            if (f === "this") t = index.byKey.has(root) ? root : undefined;
+            else if (f === "super") t = await baseOf(root);
+            else {
+              let found = false;
+              // A variable of the object, of the objects it is part of, of their bases, of a GVL.
+              for (let k = at; k && !found; k = parentKey(k)) {
+                const d = await declOf(k);
+                const dt = d ? declaredType(d, first!) : undefined;
+                if (dt) (t = typeKey(dt)), (found = true);
+              }
+              const base = found ? undefined : await baseOf(root);
+              if (base) {
+                const mt = await memberOf(base, first!);
+                if (mt !== undefined) (t = mt), (found = true);
+              }
+              if (!found) {
+                await readKeys(gvlKeys);
+                for (const g of gvlKeys) {
+                  const d = objectByKey(g)?.declaration;
+                  const dt = d ? declaredType(d, first!) : undefined;
+                  if (dt) {
+                    (t = typeKey(dt)), (found = true);
+                    break;
+                  }
+                }
+              }
+              // Else an object of the project (GVL_IO.x, PRG_A.x, E_Mode.x, a function), or a name from outside it (SMC_COORD_SYSTEM.MCS, a device).
+              if (!found) t = index.byKey.has(f) ? f : null;
+            }
+            for (const p of rest) {
+              if (!t) return t;
+              t = await memberOf(t, p);
+            }
+            return t;
+          };
+          const declarers = new Set(declKeys);
+          /** Whose variable an unqualified use in object `key` is: the closest declaration, through the objects it is part of and their bases. */
+          const plainIsOwners = async (key: string) => {
+            for (let k = key; k; k = parentKey(k)) {
+              if (k === ownerKey) return true;
+              if (declarers.has(k)) return false;
+            }
+            for (let k = await baseOf(key.split(".")[0]!), n = 0; k && n < 16; k = await baseOf(k), n++) {
+              if (k === ownerKey) return true;
+              if (declarers.has(k)) return false;
+            }
+            return ownerNode.kind === "gvl";
+          };
+          const unclear: string[] = [];
+          const kept: Ref[] = [];
+          for (const x of refs) {
             const key = keyOfRef(x);
-            if (inOwner(key)) return true;
             const loc = parseLocation(x.location);
             const o = objectByKey(key);
             const text = loc && o ? (loc.part === "declaration" ? o.declaration : o.implementation) : undefined;
-            const use = loc && text !== undefined ? useContext(text, loc.line, loc.col, oldName) : undefined;
-            if (!use) {
-              unclear.push(`${x.pou} ${x.location} ${x.text}`.trim());
-              return false;
+            if (!loc || text === undefined) {
+              // No ST text to look at (a graphical body, an object not in the tree): reported below, unless it is clearly another variable.
+              let other = false;
+              for (let k = key; k && k !== ownerKey && !other; k = parentKey(k)) other = declarers.has(k);
+              if (!other) kept.push(x);
+              continue;
             }
-            if (use.how === "plain") {
-              // Unqualified: the object's own variable, or (for a GVL owner) the owner's, unless the object declares one itself.
-              return ownerNode.kind === "gvl" && !declarers.has(key) && !declarers.has(key.split(".")[0]!);
-            }
-            const yes = use.chain ? leadsToOwner(use.chain, key) : undefined;
-            if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`);
-            return yes === true;
-          });
+            const use = useContext(text, loc.line, loc.col, oldName);
+            const yes = !use ? undefined : use.how === "plain" ? await plainIsOwners(key) : use.chain ? await resolve(use.chain, key).then((t) => (t === null ? false : t === undefined ? undefined : ownerOrDerived(t))) : undefined;
+            if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`.replace(/:\s*$/, ""));
+            else if (yes) kept.push(x);
+          }
           if (unclear.length)
             throw new Error(
-              `Other objects declare ${oldName} too, and these uses can't be told apart (nothing was changed):\n${unclear.map((u) => `- ${u}`).join("\n")}\nRename ${owner}.${oldName} by hand with write_object, or rename the others first.`,
+              `These uses of ${oldName} can't be told apart from ${owner}.${oldName} (nothing was changed):\n${unclear.map((u) => `- ${u}`).join("\n")}\nRename them by hand with write_object, or rename what they go through first.`,
             );
+          refs = kept;
         }
 
         // A constant used in type bounds (ARRAY[0..c_iMax - 1], STRING(c_iLen)): CODESYS's
