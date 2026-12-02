@@ -503,7 +503,9 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
               continue;
             }
             const use = useContext(text, loc.line, loc.col, oldName);
-            const yes = !use ? undefined : use.how === "plain" ? await plainIsOwners(key) : use.chain ? await resolve(use.chain, key).then((t) => (t === null ? false : t === undefined ? undefined : ownerOrDerived(t))) : undefined;
+            // Another object's declaration of the name (a variable, struct member, enum value 'MCS := 1') is its own.
+            if (/^declaration$/i.test(x.access) && key !== ownerKey && !use?.chain) continue;
+            const yes =!use ? undefined : use.how === "plain" ? await plainIsOwners(key) : use.chain ? await resolve(use.chain, key).then((t) => (t === null ? false : t === undefined ? undefined : ownerOrDerived(t))) : undefined;
             if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`.replace(/:\s*$/, ""));
             else if (yes) kept.push(x);
           }

@@ -118,15 +118,15 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
           },
         },
         { action: "create_object", args: { kind: "method", name: "M", parent: "FB_Mix", declaration: "METHOD M : BOOL\nVAR_INPUT\nEND_VAR", implementation: "_fbX.i_y := 1;\n_fbX();" } },
-        { action: "create_object", args: { kind: "function_block", name: "FB_Base", declaration: "FUNCTION_BLOCK FB_Base\nVAR\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Base", declaration: "FUNCTION_BLOCK FB_Base\nVAR_OUTPUT\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" } },
         { action: "create_object", args: { kind: "function_block", name: "FB_Derived", declaration: "FUNCTION_BLOCK FB_Derived EXTENDS FB_Base\nVAR\nEND_VAR", implementation: "iCount := iCount + 1;" } },
         {
           action: "create_object",
           args: {
             kind: "program",
             name: "PRG_Mix",
-            declaration: "PROGRAM PRG_Mix\nVAR\n    fbMix : FB_Mix;\n    fbTon2 : TON;\n    fbD : FB_Derived;\n    e : E_Sys;\nEND_VAR",
-            implementation: "fbTon2(IN := TRUE, PT := T#2S);\nfbMix(TrackLeft := GVL_Dev.TrackLeft, i_uDist := 3);\nGVL_Dev.TrackLeft := fbTon2.Q;\ne := E_Sys.MCS;\nfbD();\nfbD.iCount := 0;",
+            declaration: "PROGRAM PRG_Mix\nVAR\n    fbMix : FB_Mix;\n    fbTon2 : TON;\n    fbD : FB_Derived;\n    e : E_Sys;\n    n : INT;\nEND_VAR",
+            implementation: "fbTon2(IN := TRUE, PT := T#2S);\nfbMix(TrackLeft := GVL_Dev.TrackLeft, i_uDist := 3);\nGVL_Dev.TrackLeft := fbTon2.Q;\ne := E_Sys.MCS;\nfbD();\nn := fbD.iCount;",
           },
         },
       ],
@@ -197,7 +197,7 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     await ok("rename_symbol", { kind: "variable", owner: "FB_Base", name: "iCount", newName: "_iCount" });
     expect(await text("FB_Base")).toMatch(/THIS\^\._iCount := 0;/);
     expect(await text("FB_Derived")).toMatch(/_iCount := _iCount \+ 1;/);
-    expect(await text("PRG_Mix")).toMatch(/fbD\._iCount := 0;/);
+    expect(await text("PRG_Mix")).toMatch(/n := fbD\._iCount;/);
     await builds();
   }, LONG);
 

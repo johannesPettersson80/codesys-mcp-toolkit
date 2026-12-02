@@ -115,7 +115,9 @@ function scan(objects: Record<string, Obj>, name: string): Ref[] {
       (text ?? "").split("\n").forEach((l, i) => {
         if (part === "Decl" && i === 0) return; // the header
         for (const m of l.matchAll(new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, "gi"))) {
-          const decl = part === "Decl" && /^\s*(,|:(?!=))/.test(l.slice(m.index + m[0].length));
+          const rest = l.slice(m.index + m[0].length);
+          // A variable (a : INT) or an enum value (MCS := 1): CODESYS gives both as a declaration.
+          const decl = part === "Decl" && (/^\s*(,|:(?!=))/.test(rest) || (o.kind === "dut" && /^\s*(:=|$)/.test(rest)));
           out.push(ref(path.replace(/\//g, "."), i + 1, m.index + 1, part, decl ? "Declaration" : "Read"));
         }
       });
@@ -371,7 +373,8 @@ describe("rename_symbol", () => {
     const e = await renameIn(
       {
         FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    mcs : INT;\n    eSys : SMC_COORD_SYSTEM;\nEND_VAR", implementation: "mcs := 1;\neSys := SMC_COORD_SYSTEM.MCS;" },
-        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    e : SMC_COORD_SYSTEM;\nEND_VAR", implementation: "e := SMC_COORD_SYSTEM.MCS;" },
+        E_Sys: { kind: "dut", declaration: "TYPE E_Sys :\n(\n    ACS := 0,\n    MCS := 1\n);\nEND_TYPE" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    e : SMC_COORD_SYSTEM;\n    e2 : E_Sys;\nEND_VAR", implementation: "e := SMC_COORD_SYSTEM.MCS;\ne2 := E_Sys.MCS;" },
       },
       "FB_A",
       "mcs",
@@ -379,7 +382,8 @@ describe("rename_symbol", () => {
     );
     expect(e.r.isError, e.r.text).toBe(false);
     expect(e.s.objects.FB_A!.implementation).toBe("_iMcs := 1;\neSys := SMC_COORD_SYSTEM.MCS;");
-    expect(e.s.objects.PLC_PRG!.implementation).toBe("e := SMC_COORD_SYSTEM.MCS;");
+    expect(e.s.objects.PLC_PRG!.implementation).toBe("e := SMC_COORD_SYSTEM.MCS;\ne2 := E_Sys.MCS;");
+    expect(e.s.objects.E_Sys!.declaration).toContain("MCS := 1");
     // TrackLeft is also a global axis in the device tree: not in any declaration of the project.
     const g = await renameIn(
       {
@@ -441,9 +445,9 @@ describe("rename_symbol", () => {
     expect(i.s.objects["FB_A/_Method"]!.implementation).toBe("_fbX.i_iY := 1;\n_fbX(i_iY := 2);");
     const d = await renameIn(
       {
-        FB_Base: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Base\nVAR\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" },
+        FB_Base: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Base\nVAR_OUTPUT\n    iCount : INT;\nEND_VAR", implementation: "THIS^.iCount := 0;" },
         FB_Derived: { kind: "pou", declaration: "FUNCTION_BLOCK FB_Derived EXTENDS FB_Base\nVAR\nEND_VAR", implementation: "iCount := iCount + 1;" },
-        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbD : FB_Derived;\n    iCount : INT;\nEND_VAR", implementation: "fbD.iCount := iCount;" },
+        PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbD : FB_Derived;\n    iCount : INT;\nEND_VAR", implementation: "iCount := fbD.iCount;" },
       },
       "FB_Base",
       "iCount",
@@ -452,7 +456,7 @@ describe("rename_symbol", () => {
     expect(d.r.isError, d.r.text).toBe(false);
     expect(d.s.objects.FB_Base!.implementation).toBe("THIS^._iCount := 0;");
     expect(d.s.objects.FB_Derived!.implementation).toBe("_iCount := _iCount + 1;");
-    expect(d.s.objects.PLC_PRG!.implementation).toBe("fbD._iCount := iCount;");
+    expect(d.s.objects.PLC_PRG!.implementation).toBe("iCount := fbD._iCount;");
   });
 
   it("renames a POU in a folder", async () => {
