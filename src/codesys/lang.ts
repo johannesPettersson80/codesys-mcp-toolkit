@@ -268,6 +268,32 @@ export function renamedEvent(event: string, kind: "variable" | "pou", owner: str
   return undefined;
 }
 
+/**
+ * Names CODESYS doesn't accept as a variable name: ST keywords, IL and other operators, elementary
+ * types. The list is what CODESYS V3.5 SP21 rejected when each name was declared and used in an FB,
+ * so names it accepts (JMP, METHOD, REF, N, P, INT_TO_REAL...) aren't in it.
+ */
+const RESERVED = new Set(
+  `ABS ABSTRACT ACOS ACTION ADD ADR AND ANDN AND_THEN ANY ANY_INT ANY_NUM ANY_REAL ARRAY ASIN AT ATAN BIT BITADR
+  BOOL BOOL_TO_INT BY BYTE CAL CALC CALCN CASE CHAR CONSTANT CONTINUE COS DATE DATE_AND_TIME DINT DIV DO DT
+  DWORD ELSE ELSIF END_ACTION END_CASE END_FOR END_FUNCTION END_FUNCTION_BLOCK END_IF END_INTERFACE END_METHOD
+  END_PROGRAM END_PROPERTY END_REPEAT END_STRUCT END_TYPE END_UNION END_VAR END_WHILE EQ EXIT EXP EXPT EXTENDS
+  FALSE FINAL FOR FROM FUNCTION FUNCTION_BLOCK GE GT IF IMPLEMENTS INDEXOF INI INT INTERFACE JMPCN LD LDATE LDN
+  LDT LE LIMIT LINT LN LOG LREAL LT LTIME LTOD LWORD MAX MIN MOD MOVE MUL MUX NE NOT OF OR ORN OR_ELSE
+  PERSISTENT POINTER PRIVATE PROGRAM PROPERTY PROTECTED PUBLIC R READ_ONLY READ_WRITE REAL REAL_TO_INT
+  REFERENCE REPEAT RET RETAIN RETC RETCN RETURN ROL ROR S SEL SHL SHR SIN SINT SIZEOF SQRT ST STN STRING STRUCT
+  SUB SUPER TAN THEN THIS TIME TIME_OF_DAY TO TOD TO_INT TRUE TRUNC TRUNC_INT TYPE UDINT UINT ULINT UNION UNTIL
+  USING USINT VAR VAR_ACCESS VAR_CONFIG VAR_EXTERNAL VAR_GLOBAL VAR_INPUT VAR_INST VAR_IN_OUT VAR_OUTPUT
+  VAR_STAT VAR_TEMP WCHAR WHILE WORD WSTRING XOR XORN XSIZEOF __CATCH __COMPARE_AND_SWAP __DELETE __ENDTRY
+  __FINALLY __ISVALIDREF __NEW __POSITION __POUNAME __QUERYINTERFACE __QUERYPOINTER __SYSTEM __TESTANDSET __TRY
+  __UXINT __VARINFO __XADD __XINT __XWORD`.split(/\s+/),
+);
+
+/** Whether CODESYS reserves a name (in any case: `sT` is `ST`, the IL store operator). */
+export function isReservedName(name: string): boolean {
+  return RESERVED.has(name.toUpperCase());
+}
+
 interface Spot {
   line: number;
   col?: number;
@@ -295,6 +321,8 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     async ({ kind, owner, name, newName }) =>
       run(async () => {
         if (kind === "variable" && !name) throw new Error("Give the variable's name.");
+        // Checked before anything changes: a reserved name breaks the build, and the next renames need a compiling project.
+        if (isReservedName(newName)) throw new Error(`${newName} can't be used as a name: CODESYS reserves ${newName.toUpperCase()} (a keyword, operator or type name). Nothing was changed; choose another name.`);
         const b = ctx.bridge;
         const tree = await b.call<{ nodes: TreeNode[]; application?: string | null }>("tree", {});
         const index = new ObjectIndex(tree.nodes);
