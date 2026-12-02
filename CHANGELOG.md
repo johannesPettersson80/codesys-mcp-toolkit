@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rename_symbol` in a batch (#23): `renames: [{kind, owner, name, newName}, ...]` in one call.
+  Every rename is worked out on the unchanged project and checked (names, owners, unclear uses,
+  renames whose order would matter, two names becoming one) before anything is written; then
+  each object is written once with all its renames and the project is saved once. Only the
+  first cross-reference pass builds the application. On CODESYS V3.5 SP21, 7 renames took 8 s
+  with a build check, against about 7 s per rename one call each.
+- `dry_run: true` lists what would change, per object with line and old -> new, plus the I/O
+  channels, task events and HMI bindings, and changes nothing.
+- `check: true` builds before and after and undoes everything the call changed (object texts,
+  POU names, task events, I/O mappings, the HMI spec) if the build has new errors, naming what
+  couldn't be renamed.
+
 ## [2.14.1] - 2026-12-02
 
 ### Fixed

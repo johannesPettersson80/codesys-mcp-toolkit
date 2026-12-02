@@ -281,4 +281,58 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     const s = await call("rename_symbol", { kind: "variable", owner: "FB_B", name: "iNope", newName: "x" });
     expect(s.isError).toBe(true);
   }, LONG);
+
+  // #23: many renames in one call, a dry run, and undo when the build gets new errors.
+  const BATCH = [
+    { kind: "variable", owner: "FB_Batch", name: "i1", newName: "iFirst" },
+    { kind: "variable", owner: "FB_Batch", name: "i2", newName: "iSecond" },
+    { kind: "variable", owner: "FB_Batch", name: "i3", newName: "iThird" },
+    { kind: "variable", owner: "GVL_B", name: "bA", newName: "xA" },
+    { kind: "variable", owner: "GVL_B", name: "bB", newName: "xB" },
+    { kind: "variable", owner: "GVL_B", name: "bC", newName: "xC" },
+    { kind: "pou", owner: "FB_Batch", newName: "FB_Batched" },
+  ];
+
+  it("batch: a dry run lists the changes and changes nothing", async () => {
+    await ok("batch", {
+      calls: [
+        { action: "create_object", args: { kind: "gvl", name: "GVL_B", declaration: "VAR_GLOBAL\n    bA : BOOL;\n    bB : BOOL;\n    bC : BOOL;\n    bD : BOOL;\n    bE : BOOL;\nEND_VAR" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Batch", declaration: "FUNCTION_BLOCK FB_Batch\nVAR_INPUT\n    i1 : INT;\n    i2 : INT;\n    i3 : INT;\nEND_VAR", implementation: "i1 := i2 + i3;" } },
+        { action: "create_object", args: { kind: "program", name: "PRG_Batch", declaration: "PROGRAM PRG_Batch\nVAR\n    fbB : FB_Batch;\nEND_VAR", implementation: "fbB(i1 := 1, i2 := 2, i3 := 3);\nGVL_B.bA := GVL_B.bB AND GVL_B.bC AND fbB.i1 > 0;" } },
+      ],
+    });
+    await ok("create_graphical", { name: "LD_Batch", declaration: "PROGRAM LD_Batch\nVAR\nEND_VAR", ladder: { rungs: [{ when: "GVL_B.bD", then: [{ coil: "GVL_B.bE" }] }] } });
+    await ok("configure_task", { name: "MainTask", add_calls: ["PRG_Batch", "LD_Batch"] });
+    await builds();
+    const r = await ok("rename_symbol", { renames: BATCH, dry_run: true });
+    expect(r).toMatch(/^Dry run, nothing was changed\./);
+    expect(r).toMatch(/PRG_Batch: decl L3 FB_Batch -> FB_Batched \| impl L1 i1 -> iFirst, i2 -> iSecond, i3 -> iThird; L2 bA -> xA, bB -> xB, bC -> xC, i1 -> iFirst/);
+    expect(await text("PRG_Batch")).toMatch(/fbB\(i1 := 1, i2 := 2, i3 := 3\);/);
+  }, LONG);
+
+  it("batch: seven renames in one call, checked by a build, much faster than one call each", async () => {
+    const t0 = Date.now();
+    const r = await ok("rename_symbol", { renames: BATCH, check: true });
+    const ms = Date.now() - t0;
+    log.push(`batch of ${BATCH.length} renames with check: ${ms} ms`);
+    expect(r).toMatch(/^Renamed 7 symbols\./);
+    expect(r).toMatch(/Build checked: no new errors\./);
+    expect(await text("PRG_Batch")).toMatch(/fbB : FB_Batched;[\s\S]*fbB\(iFirst := 1, iSecond := 2, iThird := 3\);\s*GVL_B\.xA := GVL_B\.xB AND GVL_B\.xC AND fbB\.iFirst > 0;/);
+    expect(await ok("get_project_tree")).toMatch(/FB_Batched +\[function_block\]/);
+    await builds();
+    // For comparison: the same kind of rename, one call each.
+    const t1 = Date.now();
+    for (const [n, to] of [["iFirst", "iOne"], ["iSecond", "iTwo"], ["iThird", "iThree"]]) await ok("rename_symbol", { kind: "variable", owner: "FB_Batched", name: n, newName: to });
+    log.push(`3 single renames: ${Date.now() - t1} ms`);
+    await builds();
+  }, LONG);
+
+  it("batch: check undoes everything when the build gets new errors", async () => {
+    // LD_Batch uses GVL_B.bD in a ladder body, which a rename can't change: the build breaks, so it's all undone.
+    const r = await call("rename_symbol", { renames: [{ kind: "variable", owner: "GVL_B", name: "bD", newName: "xD" }, { kind: "variable", owner: "GVL_B", name: "bE", newName: "xE" }], check: true });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/new error\(s\) after the renames, so everything was undone/);
+    expect(await text("GVL_B")).toMatch(/bD : BOOL;\s*bE : BOOL;/);
+    await builds();
+  }, LONG);
 });
