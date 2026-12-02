@@ -459,6 +459,17 @@ describe("rename_symbol", () => {
     expect(d.s.objects.PLC_PRG!.implementation).toBe("iCount := fbD._iCount;");
   });
 
+  it("says, as an error, which visualization elements still bind the old name, and leaves another type's member alone", async () => {
+    // As CODESYS SP21 reports them: the visualization's Update, an element id, the bound path.
+    const visu = (id: number, path: string): Ref => ({ access: "Read", pou: "Visu_Overview.Update", location: `Element ID ${id}`, text: `${path} (Read)` });
+    const s = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu(8, "PLC_PRG.fbA.iCurrentState"), visu(11, "PLC_PRG.fbA.iCurrentState"), visu(11, "PLC_PRG.fbA.iCurrentState"), visu(12, "PLC_PRG.fbB.iCurrentState")] });
+    const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/Renamed FB_A\.iCurrentState to iState: 6 occurrence\(s\)/);
+    expect(r.text).toMatch(/Not changed \(do these by hand\): Visu_Overview \(visualization elements 8, 11\)\./);
+    expect(r.text).not.toMatch(/\b12\b/);
+  });
+
   it("renames a POU in a folder", async () => {
     const s = stub(
       { "Lib/FB_Pump": { kind: "pou", declaration: "FUNCTION_BLOCK FB_Pump\nVAR\nEND_VAR", implementation: "" }, PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbP : FB_Pump;\nEND_VAR", implementation: "fbP();" } },

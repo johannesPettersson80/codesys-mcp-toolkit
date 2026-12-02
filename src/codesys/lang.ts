@@ -495,7 +495,18 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
             const loc = parseLocation(x.location);
             const o = objectByKey(key);
             const text = loc && o ? (loc.part === "declaration" ? o.declaration : o.implementation) : undefined;
-            if (!loc || text === undefined) {
+            if (!loc) {
+              // A visualization element ('Visu_Main.Update', 'Element ID 8') names the full path it binds ('PLC_PRG.fbA.iX'):
+              // reported below as not changed, unless the path leads to another type's member.
+              const parts = memberChain(x.text.replace(/\s*\([^()]*\)\s*$/, ""));
+              if (parts.length > 1 && parts[parts.length - 1]!.toLowerCase() === oldName.toLowerCase()) {
+                const t = await resolve(parts.slice(0, -1).join("."), "");
+                if (typeof t === "string" && !(await ownerOrDerived(t))) continue;
+              }
+              kept.push(x);
+              continue;
+            }
+            if (text === undefined) {
               // No ST text to look at (a graphical body, an object not in the tree): reported below, unless it is clearly another variable.
               let other = false;
               for (let k = key; k && k !== ownerKey && !other; k = parentKey(k)) other = declarers.has(k);
@@ -543,9 +554,18 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
 
         const byObj = new Map<string, { declaration: Spot[]; implementation: Spot[] }>();
         const skipped: string[] = [];
+        // Uses without a line (visualization elements): this rename can't change them, and the build fails until they are.
+        const noLine = new Map<string, string[]>();
         for (const x of refs) {
           const loc = parseLocation(x.location);
-          if (!loc) continue;
+          if (!loc) {
+            const obj = x.pou.replace(/\.Update$/i, "");
+            const at = x.location.replace(/^Element ID\s*/i, "").trim();
+            const seen = noLine.get(obj) ?? [];
+            if (at && !seen.includes(at)) seen.push(at);
+            noLine.set(obj, seen);
+            continue;
+          }
           const path = pathOf(x);
           if (!path) {
             skipped.push(`${x.pou} (not found in the project tree)`);
@@ -555,6 +575,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           e[loc.part].push({ line: loc.line, ...(loc.col ? { col: loc.col } : {}) });
           byObj.set(path, e);
         }
+        for (const [obj, ids] of noLine) skipped.push(`${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`);
         if (kind === "pou") {
           const e = byObj.get(ownerNode.path) ?? { declaration: [], implementation: [] };
           e.declaration.push({ line: 1 });
