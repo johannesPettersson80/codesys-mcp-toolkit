@@ -201,6 +201,37 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     await builds();
   }, LONG);
 
+  it("updates the HMI spec, so a re-export builds the pages with the new names", async () => {
+    await ok("batch", {
+      calls: [
+        { action: "create_object", args: { kind: "gvl", name: "GVL_Hmi", declaration: "VAR_GLOBAL\n    xLamp : BOOL;\n    rSpeed : REAL;\nEND_VAR" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Hmi", declaration: "FUNCTION_BLOCK FB_Hmi\nVAR_OUTPUT\n    xOn : BOOL;\nEND_VAR", implementation: "xOn := GVL_Hmi.xLamp;" } },
+        { action: "create_object", args: { kind: "program", name: "PRG_Hmi", declaration: "PROGRAM PRG_Hmi\nVAR\n    fbH : FB_Hmi;\nEND_VAR", implementation: "fbH();" } },
+      ],
+    });
+    await ok("hmi_save_screen", {
+      screen: {
+        name: "Main",
+        title: "Rename",
+        login: false,
+        widgets: [
+          { type: "status", title: "Lamp", at: [1, 1, 4, 3], items: [{ label: "On", on: "PRG_Hmi.fbH.xOn" }] },
+          { type: "buttons", title: "Lamp", at: [5, 1, 4, 3], items: [{ label: "Toggle", variable: "GVL_Hmi.xLamp" }] },
+          { type: "value", title: "Speed", at: [9, 1, 4, 3], value: "GVL_Hmi.rSpeed" },
+        ],
+      },
+    });
+    expect(await ok("hmi_export_codesys")).toMatch(/Compiles with 0 errors/);
+    const r1 = await ok("rename_symbol", { kind: "variable", owner: "FB_Hmi", name: "xOn", newName: "o_xOn" });
+    expect(r1).toMatch(/HMI: \d+ binding\(s\) updated in Rename\.hmi\.json \(PRG_Hmi\.fbH\.xOn -> PRG_Hmi\.fbH\.o_xOn\)/);
+    expect(r1).toMatch(/Run hmi_export_codesys: Visu_Main still binds the old name/);
+    const r2 = await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "xLamp", newName: "xLampCmd" });
+    expect(r2).toMatch(/GVL_Hmi\.xLamp -> GVL_Hmi\.xLampCmd/);
+    await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "rSpeed", newName: "rSpeedAct" });
+    expect(await ok("hmi_export_codesys")).toMatch(/Compiles with 0 errors/);
+    await builds();
+  }, LONG);
+
   afterAll(async () => {
     await client?.close();
     await ctx?.bridge.stop();

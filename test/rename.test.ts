@@ -9,8 +9,10 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
-import { declaredType, ObjectIndex, useContext } from "../src/codesys/lang.js";
+import { declaredType, ObjectIndex, renameHmiPaths, useContext } from "../src/codesys/lang.js";
 import { tempDir, viaCodesys } from "./helpers.js";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 interface Obj {
   kind: string;
@@ -92,8 +94,8 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
   return { bridge, writes, renames, remaps, objects, taskChanges };
 }
 
-async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>) {
-  const ctx = { bridge: s.bridge as unknown as AppContext["bridge"], autosave: false, workspace: tempDir(), startWaitMs: 0, project: { path: "X.project" } } as AppContext;
+async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>, project = "X.project") {
+  const ctx = { bridge: s.bridge as unknown as AppContext["bridge"], autosave: false, workspace: tempDir(), startWaitMs: 0, project: { path: project } } as AppContext;
   const server = createServer(ctx);
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
@@ -468,6 +470,43 @@ describe("rename_symbol", () => {
     expect(r.text).toMatch(/Renamed FB_A\.iCurrentState to iState: 6 occurrence\(s\)/);
     expect(r.text).toMatch(/Not changed \(do these by hand\): Visu_Overview \(visualization elements 8, 11\)\./);
     expect(r.text).not.toMatch(/\b12\b/);
+  });
+
+  it("rewrites the owner's paths in the HMI spec, in any string, and leaves other types' members alone", async () => {
+    const owns = async (prefix: string[]) => (prefix.join(".") === "PLC_PRG.fbA" ? true : prefix.join(".") === "PLC_PRG.fbB" ? false : undefined);
+    const r = await renameHmiPaths(
+      [{ name: "Main", title: "PLC_PRG.fbA.iState shown", widgets: [{ type: "value", value: "PLC_PRG.fbA.iState" }, { type: "value", value: "PLC_PRG.fbB.iState" }, { type: "buttons", items: [{ label: "Ack", variable: "@ack:PLC_PRG.fbA.iState" }] }, { type: "value", value: "GetIt.iState" }, { type: "frame", params: { v: "PLC_PRG.fbA.iState[2]" } }] }],
+      "variable",
+      "iState",
+      "iMode",
+      owns,
+    );
+    expect(r.data).toEqual([{ name: "Main", title: "PLC_PRG.fbA.iMode shown", widgets: [{ type: "value", value: "PLC_PRG.fbA.iMode" }, { type: "value", value: "PLC_PRG.fbB.iState" }, { type: "buttons", items: [{ label: "Ack", variable: "@ack:PLC_PRG.fbA.iMode" }] }, { type: "value", value: "GetIt.iState" }, { type: "frame", params: { v: "PLC_PRG.fbA.iMode[2]" } }] }]);
+    expect(r.unclear).toEqual(["GetIt.iState"]);
+    const pou = await renameHmiPaths({ value: "PLC_PRG.x", other: "PRG_B.PLC_PRG.x", label: "PLC_PRG" }, "pou", "PLC_PRG", "PRG_Main", owns);
+    expect(pou.data).toEqual({ value: "PRG_Main.x", other: "PRG_B.PLC_PRG.x", label: "PLC_PRG" });
+  });
+
+  it("updates hmi.json on a rename; a generated page that still binds the old name is a note, a hand-made one an error", async () => {
+    const dir = tempDir();
+    const hmiFile = join(dir, "X.hmi.json");
+    const visu = (pou: string, id: number, path: string): Ref => ({ access: "Read", pou: `${pou}.Update`, location: `Element ID ${id}`, text: `${path} (Read)` });
+    const spec = { version: 1, screens: [{ name: "Overview", widgets: [{ type: "buttons", items: [{ label: "Go", variable: "PLC_PRG.fbA.iCurrentState" }] }, { type: "value", value: "PLC_PRG.fbB.iCurrentState" }] }], translations: { de: { Go: "Los" } } };
+    writeFileSync(hmiFile, JSON.stringify(spec));
+    const s = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu("Visu_Overview", 8, "PLC_PRG.fbA.iCurrentState")] });
+    const r = await rename(s, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" }, join(dir, "X.project"));
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toMatch(/HMI: 1 binding\(s\) updated in X\.hmi\.json \(PLC_PRG\.fbA\.iCurrentState -> PLC_PRG\.fbA\.iState\)\. Run hmi_export_codesys: Visu_Overview still binds the old name/);
+    const after = JSON.parse(readFileSync(hmiFile, "utf8"));
+    expect(after.screens[0].widgets[0].items[0].variable).toBe("PLC_PRG.fbA.iState");
+    expect(after.screens[0].widgets[1].value).toBe("PLC_PRG.fbB.iCurrentState");
+    expect(after.translations).toEqual({ de: { Go: "Los" } });
+    // A visualization that isn't one of the spec's pages is changed by hand: still an error.
+    writeFileSync(hmiFile, JSON.stringify(spec));
+    const t = stub(sharedObjects(), { "variable:icurrentstate": [...sharedRefs(), visu("Visu_Hand", 5, "PLC_PRG.fbA.iCurrentState")] });
+    const rt = await rename(t, { kind: "variable", owner: "FB_A", name: "iCurrentState", newName: "iState" }, join(dir, "X.project"));
+    expect(rt.isError).toBe(true);
+    expect(rt.text).toMatch(/Not changed \(do these by hand\): Visu_Hand \(visualization element 5\)\./);
   });
 
   it("renames a POU in a folder", async () => {

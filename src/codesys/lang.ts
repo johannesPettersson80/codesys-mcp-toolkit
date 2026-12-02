@@ -3,6 +3,8 @@
  * including FBs in compiled libraries (TON, MC_MoveAbsolute, SysFileOpen...),
  * and where a name is read, written or called. See watcher/mcp_lang.py.
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import * as z from "zod/v4";
 import type { ActionResult, RegisterAction } from "../actions.js";
 import type { AppContext } from "../tools.js";
@@ -302,6 +304,59 @@ export function memberChain(text: string): string[] {
   return text.replace(/\[[^\]]*\]/g, "").split(".").map((s) => s.trim()).filter(Boolean);
 }
 
+/**
+ * Every dotted variable path in the strings of an HMI spec ('PLC_PRG.fbA.iX', 'GVL_IO.aMeas[0].wConf',
+ * also inside a longer string) with the renamed name in it, rewritten: for a POU or GVL its first
+ * part; for a variable a later part when `owns` says the parts before it lead to the owner
+ * (undefined: can't tell, listed in `unclear` and left as it is). Returns a changed copy.
+ */
+export async function renameHmiPaths(
+  data: unknown,
+  kind: "variable" | "pou",
+  oldName: string,
+  newName: string,
+  owns: (prefix: string[]) => Promise<boolean | undefined>,
+): Promise<{ data: unknown; changed: { from: string; to: string }[]; unclear: string[] }> {
+  const changed: { from: string; to: string }[] = [];
+  const unclear: string[] = [];
+  const old = oldName.toLowerCase();
+  const path = /(?<![A-Za-z0-9_.#])[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?)+/g;
+  const one = async (p: string): Promise<string> => {
+    const segs = [...p.matchAll(/([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?/g)].map((m) => ({ name: m[1]!, index: m[2] ?? "" }));
+    let hit = false;
+    for (let i = 0; i < segs.length; i++) {
+      if (segs[i]!.name.toLowerCase() !== old) continue;
+      const yes = kind === "pou" ? i === 0 : i > 0 ? await owns(segs.slice(0, i).map((s) => s.name)) : false;
+      if (yes === undefined) unclear.push(p);
+      else if (yes) (segs[i]!.name = newName), (hit = true);
+    }
+    if (!hit) return p;
+    const to = segs.map((s) => s.name + s.index).join(".");
+    changed.push({ from: p, to });
+    return to;
+  };
+  const walk = async (v: unknown): Promise<unknown> => {
+    if (typeof v === "string") {
+      if (!v.toLowerCase().includes(old)) return v;
+      let out = "";
+      let last = 0;
+      for (const m of v.matchAll(path)) {
+        out += v.slice(last, m.index) + (await one(m[0]));
+        last = m.index + m[0].length;
+      }
+      return out + v.slice(last);
+    }
+    if (Array.isArray(v)) return Promise.all(v.map(walk));
+    if (v && typeof v === "object") {
+      const o: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v)) o[k] = await walk(x);
+      return o;
+    }
+    return v;
+  };
+  return { data: await walk(data), changed, unclear };
+}
+
 /** A task's event with a renamed variable (`GVL_X.xTrigger`) or a renamed GVL/program (`GVL_X.`); undefined when it doesn't name it. */
 export function renamedEvent(event: string, kind: "variable" | "pou", owner: string, oldName: string, newName: string, bare: boolean): string | undefined {
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -331,7 +386,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     "rename_symbol",
     {
       description:
-        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. An error when something couldn't be changed. Compile afterwards. Graphical bodies that need changes are reported, not changed.",
+        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. The HMI screens (hmi.json) get the new name too; a page hmi_export_codesys made still binds the old one until you run hmi_export_codesys again. An error when something couldn't be changed. Compile afterwards. Graphical bodies and hand-made visualizations that need changes are reported, not changed.",
       inputSchema: z.object({
         kind: z.enum(["variable", "pou"]),
         owner: z.string().describe("POU or GVL that declares the variable, or the POU to rename, e.g. 'FB_Pump' or 'Folder1/FB_Pump'"),
@@ -399,6 +454,8 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
 
         // Keep the owner's uses only, also inside the owner: other variables, struct members,
         // library FB parameters, enum literals and global names can have the same name.
+        /** For a full path (an HMI binding): whether its parts lead to the owner; undefined when that can't be told. */
+        let ownsPath: (prefix: string[]) => Promise<boolean | undefined> = async () => undefined;
         if (kind === "variable") {
           const declOf = async (key: string) => {
             await readKeys([key]);
@@ -474,6 +531,10 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
               t = await memberOf(t, p);
             }
             return t;
+          };
+          ownsPath = async (prefix) => {
+            const t = await resolve(prefix.join("."), "");
+            return t === null ? false : t === undefined ? undefined : ownerOrDerived(t);
           };
           const declarers = new Set(declKeys);
           /** Whose variable an unqualified use in object `key` is: the closest declaration, through the objects it is part of and their bases. */
@@ -575,7 +636,35 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           e[loc.part].push({ line: loc.line, ...(loc.col ? { col: loc.col } : {}) });
           byObj.set(path, e);
         }
-        for (const [obj, ids] of noLine) skipped.push(`${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`);
+        // The HMI spec (<project>.hmi.json) binds variables by their full path: the owner's are
+        // rewritten, so hmi_export_codesys builds its pages with the new name.
+        let hmi = "";
+        const hmiScreens: string[] = [];
+        const hmiFile = ctx.hmi?.file();
+        if (hmiFile && existsSync(hmiFile)) {
+          try {
+            const spec = JSON.parse(readFileSync(hmiFile, "utf8")) as { screens?: { name?: unknown }[] };
+            for (const s of spec.screens ?? []) if (typeof s?.name === "string") hmiScreens.push(s.name.toLowerCase());
+            const r = await renameHmiPaths(spec.screens ?? [], kind, oldName, newName, ownsPath);
+            if (r.changed.length) {
+              writeFileSync(hmiFile, `${JSON.stringify({ ...spec, screens: r.data }, null, 2)}\n`, "utf8");
+              const pairs = [...new Set(r.changed.map((c) => `${c.from} -> ${c.to}`))];
+              hmi = `HMI: ${r.changed.length} binding(s) updated in ${basename(hmiFile)} (${pairs.slice(0, 6).join("; ")}${pairs.length > 6 ? "; ..." : ""}).`;
+            }
+            if (r.unclear.length) skipped.push(`${basename(hmiFile)}: ${[...new Set(r.unclear)].join(", ")} (can't tell whose ${oldName} it is)`);
+          } catch (e) {
+            skipped.push(`${basename(hmiFile)} (${(e as Error).message})`);
+          }
+        }
+        // A page hmi_export_codesys makes (Visu_<screen>, Dlg_<screen>_<tag>) is rebuilt from the spec; any other visualization is changed by hand.
+        const generated = (obj: string) => hmiScreens.some((s) => obj.toLowerCase() === `visu_${s}` || obj.toLowerCase().startsWith(`dlg_${s}_`));
+        const rebuild: string[] = [];
+        for (const [obj, ids] of noLine) {
+          const where = `${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`;
+          if (generated(obj)) rebuild.push(obj);
+          else skipped.push(where);
+        }
+        if (rebuild.length) hmi = `${hmi ? `${hmi} ` : ""}Run hmi_export_codesys: ${rebuild.join(", ")} still bind${rebuild.length === 1 ? "s" : ""} the old name, and the build fails until the HMI is rebuilt.`;
         if (kind === "pou") {
           const e = byObj.get(ownerNode.path) ?? { declaration: [], implementation: [] };
           e.declaration.push({ line: 1 });
@@ -694,6 +783,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
           `Renamed ${kind === "pou" ? ownerNode.path : `${ownerNode.path}.${oldName}`} to ${newName}: ${count} occurrence(s) in ${changed.length} object(s) (${changed.join(", ")}).`,
           io,
           events,
+          hmi,
           skipped.length ? `Not changed (do these by hand): ${skipped.join(", ")}.` : "",
           "Compile to check.",
         ]
