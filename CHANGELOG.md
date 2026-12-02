@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-02
+
 ### Added
 
 - `rename_symbol` in a batch (#23): `renames: [{kind, owner, name, newName}, ...]` in one call.
