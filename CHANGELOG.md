@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-02
+
 ### Fixed
 
+- `rename_symbol` renames only the owner's variable, also inside the owner (#16, #22 by
+  @jblom-vt). Before, uses of another symbol of the same name were renamed too whenever no other
+  object of the project declared it: a library FB's parameter (`MC_Power(Axis := ...)`), an enum
+  literal (`SMC_COORD_SYSTEM.MCS`), a global axis, a struct member (`arr[i].sTime`) and the named
+  argument of another FB's call. Each use is now resolved through the declarations, methods,
+  base FBs, arrays and `THIS^`/`SUPER^`; a use that can't be told apart stops the rename before
+  anything changes. An instance used in a method of its FB (`_fbX.i_y`) is no longer refused.
+- `rename_symbol` updates the HMI spec (`<project>.hmi.json`) with the new name, and a
+  visualization element that still binds the old name is reported instead of a false
+  "Renamed": a page `hmi_export_codesys` made is rebuilt by exporting again, a hand-made
+  visualization is listed to change by hand (#22).
+- `rename_symbol` refuses a name CODESYS reserves (`sT` is the IL operator `ST`), before anything
+  changes; the list is what CODESYS V3.5 SP21 rejected (#21 by @jblom-vt).
+- `export_sources` kept deleting the file of an object renamed only in case (`Fb_A` -> `FB_A`) on
+  Windows, until the next export (#20 by @jblom-vt).
 - `hmi_screenshot`, `hmi_pid` (PDF and PNG) and the symbol sheet failed with "the browser wrote
   no screenshot" on Edge 158: it hands the job to another process and exits at once, and the
   file appears about a second later. The toolkit now waits for the file after the browser exits.
