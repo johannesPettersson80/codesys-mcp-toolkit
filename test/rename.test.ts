@@ -27,9 +27,12 @@ interface Ref {
 }
 
 /** A project of objects (path -> text), cross-references by name, and I/O channels. */
-function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channels: { device: string; key: string; variable: string }[] = [], tasks: { name: string; event?: string }[] = []) {
+function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channels: { device: string; key: string; variable: string }[] = [], tasks: { name: string; event?: string }[] = [], builds: { severity: string; text: string; object?: string }[][] = []) {
   const writes: { path: string; declaration?: string; implementation?: string }[] = [];
   const taskChanges: { name: string; event: string }[] = [];
+  /** The build flag of each cross-reference call, and how often the project was saved. */
+  const xrefBuilds: boolean[] = [];
+  let saves = 0;
   const renames: { path: string; new_name: string }[] = [];
   const remaps: { from: string; to: string }[][] = [];
   const folders = new Set<string>();
@@ -46,7 +49,10 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
             ],
           };
         case "lang.xref":
+          xrefBuilds.push(args.build !== false);
           return { references: xref[`${args.kind}:${String(args.name).toLowerCase()}`] ?? [] };
+        case "build":
+          return { messages: builds.shift() ?? [] };
         case "objects.read":
           return {
             objects: (args.paths as string[]).map((p) => {
@@ -77,6 +83,7 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
           return { changed };
         }
         case "project.save":
+          saves++;
           return {};
         case "tasks.list":
           return { tasks };
@@ -91,7 +98,18 @@ function stub(objects: Record<string, Obj>, xref: Record<string, Ref[]>, channel
     waitReady: async () => true,
     stop: async () => undefined,
   };
-  return { bridge, writes, renames, remaps, objects, taskChanges };
+  return {
+    bridge,
+    writes,
+    renames,
+    remaps,
+    objects,
+    taskChanges,
+    xrefBuilds,
+    get saves() {
+      return saves;
+    },
+  };
 }
 
 async function rename(s: ReturnType<typeof stub>, args: Record<string, unknown>, project = "X.project") {
@@ -532,5 +550,86 @@ describe("rename_symbol", () => {
     expect(s.objects["Lib/FB_Pump"]!.declaration).toMatch(/^FUNCTION_BLOCK FB_Motor/);
     expect(s.objects.PLC_PRG!.declaration).toContain("fbP : FB_Motor;");
     expect(s.renames).toMatchObject([{ path: "Lib/FB_Pump", new_name: "FB_Motor" }]);
+  });
+});
+
+describe("rename_symbol in a batch (#23)", () => {
+  const project = () => ({
+    FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR_INPUT\n    x : INT;\n    y : INT;\nEND_VAR", implementation: "x := y + 1;" },
+    PLC_PRG: { kind: "pou", declaration: "PROGRAM PLC_PRG\nVAR\n    fbA : FB_A;\nEND_VAR", implementation: "fbA(x := 1, y := 2);\nfbA.x := fbA.y;" },
+  });
+  const batch = (objects: Record<string, Obj>, builds: { severity: string; text: string; object?: string }[][] = []) =>
+    stub(objects, { "variable:x": scan(objects, "x"), "variable:y": scan(objects, "y"), "pou:fb_a": [ref("PLC_PRG", 3, 11, "Decl", "Declaration", "FB_A")] }, [], [], builds);
+  const RENAMES = [
+    { kind: "variable", owner: "FB_A", name: "x", newName: "xIn" },
+    { kind: "variable", owner: "FB_A", name: "y", newName: "yIn" },
+    { kind: "pou", owner: "FB_A", newName: "FB_Alpha" },
+  ];
+
+  it("renames everything in one pass: one write per object, one build for the cross-references, one save", async () => {
+    const s = batch(project());
+    const r = await rename(s, { renames: RENAMES });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects.FB_A!.declaration).toBe("FUNCTION_BLOCK FB_Alpha\nVAR_INPUT\n    xIn : INT;\n    yIn : INT;\nEND_VAR");
+    expect(s.objects.FB_A!.implementation).toBe("xIn := yIn + 1;");
+    expect(s.objects.PLC_PRG!.declaration).toContain("fbA : FB_Alpha;");
+    expect(s.objects.PLC_PRG!.implementation).toBe("fbA(xIn := 1, yIn := 2);\nfbA.xIn := fbA.yIn;");
+    expect(s.writes.map((w) => w.path).sort()).toEqual(["FB_A", "PLC_PRG"]);
+    expect(s.renames).toMatchObject([{ path: "FB_A", new_name: "FB_Alpha" }]);
+    expect(s.xrefBuilds).toEqual([true, false, false]);
+    expect(s.saves).toBe(1);
+    expect(r.text).toMatch(/^Renamed 3 symbols\.\n- Renamed FB_A\.x to xIn: 4 occurrence\(s\) in 2 object\(s\)/);
+  });
+
+  it("checks every rename before anything changes", async () => {
+    const s = batch(project());
+    const r = await rename(s, { renames: [RENAMES[0], { kind: "variable", owner: "FB_Nope", name: "z", newName: "zz" }, { kind: "variable", owner: "FB_A", name: "y", newName: "ST" }] });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/Nothing was changed: these renames can't be done:\n- FB_A\.y -> ST: ST can't be used as a name/);
+    expect(s.writes).toEqual([]);
+    const t = batch(project());
+    const u = await rename(t, { renames: [RENAMES[0], { kind: "variable", owner: "FB_Nope", name: "z", newName: "zz" }] });
+    expect(u.text).toMatch(/- FB_Nope\.z -> zz: There is no object 'FB_Nope'/);
+    expect(t.writes).toEqual([]);
+  });
+
+  it("refuses renames whose order would matter, the same name twice, or two names becoming one", async () => {
+    const chain = await rename(batch(project()), { renames: [{ kind: "variable", owner: "FB_A", name: "x", newName: "y" }, { kind: "variable", owner: "FB_A", name: "y", newName: "z" }] });
+    expect(chain.text).toMatch(/FB_A\.x -> y: another rename of this call renames y; do these in two calls/);
+    const twice = await rename(batch(project()), { renames: [RENAMES[0], { ...RENAMES[0], newName: "xOther" }] });
+    expect(twice.text).toMatch(/FB_A\.x is renamed 2 times/);
+    const same = await rename(batch(project()), { renames: [RENAMES[0], { ...RENAMES[1], newName: "xIn" }] });
+    expect(same.text).toMatch(/FB_A\.y and FB_A\.x would both be called xIn/);
+    expect([chain, twice, same].every((r) => r.isError)).toBe(true);
+  });
+
+  it("dry_run lists the changes per object and changes nothing", async () => {
+    const s = batch(project());
+    const r = await rename(s, { renames: RENAMES, dry_run: true });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toMatch(/^Dry run, nothing was changed\./);
+    expect(r.text).toMatch(/- Would rename FB_A\.y to yIn: 4 occurrence\(s\)/);
+    expect(r.text).toMatch(/ {2}PLC_PRG: decl L3 FB_A -> FB_Alpha \| impl L1 x -> xIn, y -> yIn; L2 x -> xIn, y -> yIn/);
+    expect(s.writes).toEqual([]);
+    expect(s.renames).toEqual([]);
+    expect(s.saves).toBe(0);
+    expect(s.objects.FB_A!.implementation).toBe("x := y + 1;");
+  });
+
+  it("check: undoes everything when the build has new errors", async () => {
+    const s = batch(project(), [[{ severity: "Error", text: "old error", object: "PRG_Old" }], [{ severity: "Error", text: "old error", object: "PRG_Old" }, { severity: "Error", text: "Unknown type: 'FB_A'", object: "PRG_Other" }]]);
+    const r = await rename(s, { renames: RENAMES, check: true });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/The build had 1 new error\(s\) after the renames, so everything was undone:\n- PRG_Other: Unknown type: 'FB_A'/);
+    expect(s.objects).toEqual(project());
+    expect(s.renames).toMatchObject([{ path: "FB_A", new_name: "FB_Alpha" }, { path: "FB_Alpha", new_name: "FB_A" }]);
+  });
+
+  it("check: keeps the renames when the build has no new errors", async () => {
+    const s = batch(project(), [[], []]);
+    const r = await rename(s, { renames: RENAMES, check: true });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toMatch(/Build checked: no new errors\.$/);
+    expect(s.objects.FB_A!.implementation).toBe("xIn := yIn + 1;");
   });
 });

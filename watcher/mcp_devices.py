@@ -251,9 +251,11 @@ def _remapped(variable, pairs):
 def op_devices_remap(args):
     """Rewrites the I/O mapping of every channel in the device tree that is mapped to a renamed
     variable: a channel's mapping is the string io_mapping.variable ('Application.GVL_IO.wFoo[3]').
-    pairs: [{from, to}] name prefixes. Leaves the IEC addresses alone."""
+    pairs: [{from, to}] name prefixes. Leaves the IEC addresses alone. dry_run: only list what
+    would change."""
     c = Ctx()
     pairs = args.get("pairs") or []
+    dry = bool(args.get("dry_run"))
     changed = []
 
     def walk(dev_path, el):
@@ -262,7 +264,8 @@ def op_devices_remap(args):
             v = to_text(_safe(lambda: m.variable, "") or "") if m is not None else ""
             new = _remapped(v, pairs) if v else None
             if new is not None and new != v:
-                m.variable = new
+                if not dry:
+                    m.variable = new
                 changed.append({"device": dev_path, "key": to_text(_safe(lambda: el.identifier, "") or ""), "from": v, "to": new})
         if _safe(lambda: el.has_sub_elements, False):
             for sub in list(el):
