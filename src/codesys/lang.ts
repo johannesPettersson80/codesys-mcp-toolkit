@@ -877,11 +877,6 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
 }
 
 /**
- * Applies the planned renames: one write per object (all renames of the batch in it at once),
- * then POU renames, task events, I/O channels, the HMI spec, and one save. With dryRun only
- * says what would change; with check builds before and after and undoes it all on new errors.
- */
-/**
  * I/O pairs that devices.remap applies first-match-wins, longest first: each pair also gets the
  * new names of the shorter pairs that are a prefix of it ('App.PRG_A.fbA.iX -> App.PRG_A.fbA.iY'
  * with 'App.PRG_A.fbA -> App.PRG_A.fbB' becomes 'App.PRG_A.fbA.iX -> App.PRG_A.fbB.iY'), so a
@@ -898,6 +893,11 @@ export function composeIoPairs<T extends { from: string; to: string }>(pairs: T[
   });
 }
 
+/**
+ * Applies the planned renames: one write per object (all renames of the batch in it at once),
+ * then POU renames, task events, I/O channels, the HMI spec, and one save. With dryRun only
+ * says what would change; with check builds before and after and undoes it all on new errors.
+ */
 async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan[], opts: { dryRun: boolean; check: boolean; batch: boolean }): Promise<string> {
   const { b, textOf } = sh;
   const errorsOf = async () => {

@@ -631,7 +631,9 @@ describe("rename_symbol in a batch (#23)", () => {
     expect(r.isError, r.text).toBe(false);
     expect(r.text).toMatch(/Build checked: no new errors\.$/);
     expect(s.objects.FB_A!.implementation).toBe("xIn := yIn + 1;");
-  });  it("check: errors in a page hmi_export_codesys made don't count, errors anywhere else still undo", async () => {
+  });
+
+  it("check: errors in a page hmi_export_codesys made don't count, errors anywhere else still undo", async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "X.hmi.json"), JSON.stringify({ version: 1, screens: [{ name: "Main", widgets: [{ type: "value", value: "GVL_X.xA" }] }] }));
     const make = (after: { severity: string; text: string; object?: string }[]) =>
