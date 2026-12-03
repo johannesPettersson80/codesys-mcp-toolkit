@@ -631,5 +631,29 @@ describe("rename_symbol in a batch (#23)", () => {
     expect(r.isError, r.text).toBe(false);
     expect(r.text).toMatch(/Build checked: no new errors\.$/);
     expect(s.objects.FB_A!.implementation).toBe("xIn := yIn + 1;");
+  });  it("check: errors in a page hmi_export_codesys made don't count, errors anywhere else still undo", async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, "X.hmi.json"), JSON.stringify({ version: 1, screens: [{ name: "Main", widgets: [{ type: "value", value: "GVL_X.xA" }] }] }));
+    const make = (after: { severity: string; text: string; object?: string }[]) =>
+      stub(
+        { GVL_X: { kind: "gvl", declaration: "VAR_GLOBAL\n    xA : BOOL;\nEND_VAR" } },
+        { "variable:xa": [{ access: "Declaration", pou: "GVL_X", location: "Line 2", text: "xA (Declaration)" }, { access: "Read", pou: "Visu_Main.Update", location: "Element ID 3", text: "GVL_X.xA (Read)" }] },
+        [],
+        [],
+        [[], after],
+      );
+    const pageError = { severity: "Error", text: "C0046: Identifier 'xA' not defined", object: "Visu_Main" };
+    const s = make([pageError]);
+    const r = await rename(s, { kind: "variable", owner: "GVL_X", name: "xA", newName: "xB", check: true }, join(dir, "X.project"));
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toMatch(/Run hmi_export_codesys: Visu_Main still binds the old name/);
+    expect(r.text).toMatch(/Build checked: no new errors apart from 1 in the HMI page\(s\) to export again\./);
+    expect(s.objects.GVL_X!.declaration).toContain("xB : BOOL;");
+    // Another object's new error still undoes the rename, the page's error aside.
+    const t = make([pageError, { severity: "Error", text: "C0046: Identifier 'xA' not defined", object: "PRG_Hand" }]);
+    const rt = await rename(t, { kind: "variable", owner: "GVL_X", name: "xA", newName: "xB", check: true }, join(dir, "X.project"));
+    expect(rt.isError).toBe(true);
+    expect(rt.text).toMatch(/The build had 1 new error\(s\) after the rename, so everything was undone:\n- PRG_Hand: /);
+    expect(t.objects.GVL_X!.declaration).toContain("xA : BOOL;");
   });
 });

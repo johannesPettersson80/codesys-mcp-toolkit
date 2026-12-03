@@ -22,10 +22,15 @@ const log: string[] = [];
 let client: Client;
 let ctx: AppContext;
 
-async function call(name: string, args: Record<string, unknown> = {}) {
+async function call(name: string, args: Record<string, unknown> = {}): Promise<{ text: string; isError: boolean }> {
   const r = (await client.callTool(viaCodesys(name, args), undefined, { timeout: LONG })) as { content: { type: string; text?: string }[]; isError?: boolean };
   const text = r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
   log.push(`> ${name} ${JSON.stringify(args).slice(0, 300)}\n${text.slice(0, 3000)}`);
+  // A long call (hmi_export_codesys on a slow machine) goes on in the background after 50 s: wait for it.
+  if (!r.isError && /is still running in CODESYS .* Call \{"action": "result"\}/.test(text)) {
+    const res = await call("result");
+    return { text: res.text.replace(/^\S+ finished after \d+ s(?: and FAILED)?:\n/, ""), isError: res.isError || /FAILED:/.test(res.text) };
+  }
   return { text, isError: !!r.isError };
 }
 async function ok(name: string, args: Record<string, unknown> = {}) {
@@ -225,8 +230,10 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     const r1 = await ok("rename_symbol", { kind: "variable", owner: "FB_Hmi", name: "xOn", newName: "o_xOn" });
     expect(r1).toMatch(/HMI: \d+ binding\(s\) updated in Rename\.hmi\.json \(PRG_Hmi\.fbH\.xOn -> PRG_Hmi\.fbH\.o_xOn\)/);
     expect(r1).toMatch(/Run hmi_export_codesys: Visu_Main still binds the old name/);
-    const r2 = await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "xLamp", newName: "xLampCmd" });
+    // Visu_Main still binds the old names until it is exported again: check doesn't count its errors.
+    const r2 = await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "xLamp", newName: "xLampCmd", check: true });
     expect(r2).toMatch(/GVL_Hmi\.xLamp -> GVL_Hmi\.xLampCmd/);
+    expect(r2).toMatch(/Build checked: no new errors apart from \d+ in the HMI page\(s\) to export again/);
     await ok("rename_symbol", { kind: "variable", owner: "GVL_Hmi", name: "rSpeed", newName: "rSpeedAct" });
     expect(await ok("hmi_export_codesys")).toMatch(/Compiles with 0 errors/);
     await builds();

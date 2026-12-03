@@ -491,7 +491,7 @@ export function registerRenameAction(reg: RegisterAction, ctx: AppContext, run: 
     "rename_symbol",
     {
       description:
-        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. The HMI screens (hmi.json) get the new name too; a page hmi_export_codesys made still binds the old one until you run hmi_export_codesys again. An error when something couldn't be changed. Compile afterwards. Graphical bodies and hand-made visualizations that need changes are reported, not changed. Many renames: pass them as renames: [{kind, owner, name, newName}, ...] in one call (much faster than one call each: one build, one write per object, one save; every rename is checked before anything changes). dry_run: true lists what would change and changes nothing. check: true builds before and after and undoes the whole call if it brought new build errors.",
+        "Rename a variable or a POU everywhere it is used, from CODESYS's cross-references: the declaration, every read, write and call, instance declarations of a renamed FB, a constant in array and STRING bounds, the event of an event task, and I/O channels in the device tree mapped to it (also through structs and nested instances). Works for objects in folders. kind 'variable': name is the variable, owner the POU, GVL or DUT that declares it. Only the owner's variable is renamed: its own uses (in its methods, actions and derived FBs too) and uses through an instance of it, a named argument of a call of it, or GVL_X.name; another variable, struct member, library FB parameter, enum literal or global name of the same name is left alone, and a use that can't be told apart stops the rename before anything changes. kind 'pou': owner is the POU to rename. The HMI screens (hmi.json) get the new name too; a page hmi_export_codesys made still binds the old one until you run hmi_export_codesys again. An error when something couldn't be changed. Compile afterwards. Graphical bodies and hand-made visualizations that need changes are reported, not changed. Many renames: pass them as renames: [{kind, owner, name, newName}, ...] in one call (much faster than one call each: one build, one write per object, one save; every rename is checked before anything changes). dry_run: true lists what would change and changes nothing. check: true builds before and after and undoes the whole call if it brought new build errors (not counting errors in pages hmi_export_codesys made, which only need exporting again).",
       inputSchema: z.object({
         kind: z.enum(["variable", "pou"]).optional(),
         owner: z.string().optional().describe("POU or GVL that declares the variable, or the POU to rename, e.g. 'FB_Pump' or 'Folder1/FB_Pump'"),
@@ -1069,7 +1069,13 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
     const after = await errorsOf();
     const key = (m: { text: string; object?: string }) => `${m.object ?? ""}|${m.text}`;
     const had = new Set(before.map(key));
-    const fresh = after.filter((m) => !had.has(key(m)));
+    // A page hmi_export_codesys made still binds the old name until it is exported again (the answer
+    // says so under "Run hmi_export_codesys"): its errors are expected, not the renames' fault.
+    const pages = new Set([...rebuild].map((v) => v.toLowerCase()));
+    const onPage = (m: { object?: string }) => (m.object ?? "").toLowerCase().split(/[\s/.()[\]]+/).some((part) => pages.has(part));
+    const newOnes = after.filter((m) => !had.has(key(m)));
+    const fresh = newOnes.filter((m) => !onPage(m));
+    const onPages = newOnes.length - fresh.length;
     if (fresh.length) {
       // Undo everything this call changed, newest first.
       if (hmiFile && hmiBefore !== undefined && hmiAfter !== undefined) writeFileSync(hmiFile, hmiBefore, "utf8");
@@ -1086,7 +1092,8 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
         `The build had ${fresh.length} new error(s) after the rename${plans.length > 1 ? "s" : ""}, so everything was undone:\n${fresh.slice(0, 10).map((m) => `- ${m.object ? `${m.object}: ` : ""}${m.text}`).join("\n")}${skipped.length ? `\nThese couldn't be renamed and are the likely cause: ${skipped.join(", ")}.` : ""}`,
       );
     }
-    checked = `Build checked: no new errors${after.length ? ` (${after.length} error(s) there were before too)` : ""}.`;
+    const old = after.length - newOnes.length;
+    checked = `Build checked: no new errors${onPages ? ` apart from ${onPages} in the HMI page(s) to export again` : ""}${old ? ` (${old} error(s) there were before too)` : ""}.`;
   }
 
   const text = [
