@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.1] - 2026-12-03
+
+### Fixed
+
+- `rename_symbol` in a batch: a channel mapped through two renamed variables (an instance and a
+  member of it, `PRG_A.fbA.astData[0].X`) got only the member's new name, so the build broke.
+  Each I/O pair now also gets the new names of the renamed parts in front of it, and a remapped
+  channel counts for every rename on its path (#24 by @jblom-vt).
+- `rename_symbol` with `check: true` undid every rename of a name bound on a page
+  `hmi_export_codesys` made, because that page binds the old name until it is exported again.
+  Errors in the pages the answer lists under "Run hmi_export_codesys" no longer count; new
+  errors anywhere else still undo the rename (#25 by @jblom-vt).
+
 ## [2.15.0] - 2026-12-02
 
 ### Added
