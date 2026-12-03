@@ -881,6 +881,23 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
  * then POU renames, task events, I/O channels, the HMI spec, and one save. With dryRun only
  * says what would change; with check builds before and after and undoes it all on new errors.
  */
+/**
+ * I/O pairs that devices.remap applies first-match-wins, longest first: each pair also gets the
+ * new names of the shorter pairs that are a prefix of it ('App.PRG_A.fbA.iX -> App.PRG_A.fbA.iY'
+ * with 'App.PRG_A.fbA -> App.PRG_A.fbB' becomes 'App.PRG_A.fbA.iX -> App.PRG_A.fbB.iY'), so a
+ * channel through two renamed variables gets both.
+ */
+export function composeIoPairs<T extends { from: string; to: string }>(pairs: T[]): T[] {
+  const sorted = [...pairs].sort((x, y) => y.from.length - x.from.length);
+  const under = (path: string, prefix: string) => path.length > prefix.length && path.toLowerCase().startsWith(prefix.toLowerCase()) && !/[A-Za-z0-9_]/.test(path[prefix.length]!);
+  return sorted.map((p) => {
+    let to = p.to;
+    // Longest prefix first: each shorter one still finds its old name in front.
+    for (const q of sorted) if (q !== p && under(p.from, q.from) && under(to, q.from)) to = q.to + to.slice(q.from.length);
+    return { ...p, to };
+  });
+}
+
 async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan[], opts: { dryRun: boolean; check: boolean; batch: boolean }): Promise<string> {
   const { b, textOf } = sh;
   const errorsOf = async () => {
@@ -1004,7 +1021,8 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
   if (rebuild.size) hmi = `${hmi ? `${hmi} ` : ""}Run hmi_export_codesys: ${[...rebuild].join(", ")} still bind${rebuild.size === 1 ? "s" : ""} the old name, and the build fails until the HMI is rebuilt.`;
 
   // I/O: the variables' exact mappings first, then the prefixes of renamed programs and GVLs.
-  const varPairs = varFirst.filter((i) => plans[i]!.kind === "variable").flatMap((i) => plans[i]!.ioPairs.map((p) => ({ ...p, plan: i })));
+  // Composed, so a channel through two renamed variables ('PRG_A.fbA.iX': fbA -> fbB, iX -> iY) gets both.
+  const varPairs = composeIoPairs(varFirst.filter((i) => plans[i]!.kind === "variable").flatMap((i) => plans[i]!.ioPairs.map((p) => ({ ...p, plan: i }))));
   const pouPairs = varFirst.filter((i) => plans[i]!.kind === "pou").flatMap((i) => plans[i]!.ioPairs.map((p) => ({ ...p, plan: i })));
   const remapped: { device: string; key: string; from: string; to: string }[] = [];
   const remapOf = plans.map(() => 0);
@@ -1014,8 +1032,9 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
     const r = await b.call<{ changed: { device: string; key: string; from: string; to: string }[] }>("devices.remap", { pairs: sorted.map(({ from, to }) => ({ from, to })), save: false, ...(opts.dryRun ? { dry_run: true } : {}) }, { timeoutMs: 300_000 });
     for (const c of r.changed) {
       remapped.push(c);
-      const p = sorted.find((x) => c.from.toLowerCase().startsWith(x.from.toLowerCase()));
-      if (p) remapOf[p.plan]!++;
+      // Every rename on the channel's path counts, not only the longest (fbA and its member iX).
+      const low = c.from.toLowerCase();
+      for (const plan of new Set(sorted.filter((x) => low.startsWith(x.from.toLowerCase()) && !/[A-Za-z0-9_]/.test(c.from[x.from.length] ?? "")).map((x) => x.plan))) remapOf[plan]!++;
     }
   };
 

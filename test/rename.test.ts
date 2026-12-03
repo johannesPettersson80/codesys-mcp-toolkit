@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
-import { declaredType, isReservedName, ObjectIndex, renameHmiPaths, useContext } from "../src/codesys/lang.js";
+import { composeIoPairs, declaredType, isReservedName, ObjectIndex, renameHmiPaths, useContext } from "../src/codesys/lang.js";
 import { tempDir, viaCodesys } from "./helpers.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -631,5 +631,48 @@ describe("rename_symbol in a batch (#23)", () => {
     expect(r.isError, r.text).toBe(false);
     expect(r.text).toMatch(/Build checked: no new errors\.$/);
     expect(s.objects.FB_A!.implementation).toBe("xIn := yIn + 1;");
+  });
+  it("remaps a channel through two renamed variables with both new names", async () => {
+    const make = (): Record<string, Obj> => ({
+      ST_Data: { kind: "dut", declaration: "TYPE ST_Data :\nSTRUCT\n    rX : REAL;\nEND_STRUCT\nEND_TYPE" },
+      FB_A: { kind: "pou", declaration: "FUNCTION_BLOCK FB_A\nVAR\n    astData : ARRAY[0..1] OF ST_Data;\nEND_VAR", implementation: "astData[0].rX := 1.0;" },
+      PRG_A: { kind: "pou", declaration: "PROGRAM PRG_A\nVAR\n    fbA : FB_A;\nEND_VAR", implementation: "fbA();" },
+    });
+    const io = (text: string): Ref => ({ access: "Read", pou: "IoConfig__ErrorPou", location: "", text: `${text} (Read)` });
+    const shared = { device: "PLC/EtherCAT/Slave", key: "In 1", variable: "Application.PRG_A.fbA.astData[0].rX" };
+    const run = (channels: { device: string; key: string; variable: string }[]) => {
+      const objects = make();
+      const s = stub(objects, { "variable:astdata": [...scan(objects, "astData"), io("PRG_A.fbA.astData")], "variable:fba": [...scan(objects, "fbA"), io("PRG_A.fbA")] }, channels);
+      return rename(s, {
+        renames: [
+          { kind: "variable", owner: "FB_A", name: "astData", newName: "astSample" },
+          { kind: "variable", owner: "PRG_A", name: "fbA", newName: "fbAcq" },
+        ],
+      });
+    };
+    const r = await run([shared, { device: "PLC/EtherCAT/Slave", key: "In 2", variable: "Application.PRG_A.fbA.astOther[0].rX" }]);
+    expect(r.isError, r.text).toBe(false);
+    expect(r.text).toContain("Application.PRG_A.fbA.astData[0].rX -> Application.PRG_A.fbAcq.astSample[0].rX");
+    expect(r.text).toContain("Application.PRG_A.fbA.astOther[0].rX -> Application.PRG_A.fbAcq.astOther[0].rX");
+    // Only the shared channel: it counts for both renames, so neither is reported as left to do by hand.
+    const one = await run([shared]);
+    expect(one.isError, one.text).toBe(false);
+    expect(one.text).not.toMatch(/Not changed/);
+  });
+
+  it("composes I/O pairs: each gets the new names of the shorter pairs in front of it, longest first", () => {
+    expect(
+      composeIoPairs([
+        { from: "App.PRG_A", to: "App.PRG_Main" },
+        { from: "App.PRG_A.fbA", to: "App.PRG_A.fbB" },
+        { from: "App.PRG_A.fbA.iX", to: "App.PRG_A.fbA.iY" },
+        { from: "App.PRG_A.fbAx", to: "App.PRG_A.fbAy" },
+      ]),
+    ).toEqual([
+      { from: "App.PRG_A.fbA.iX", to: "App.PRG_Main.fbB.iY" },
+      { from: "App.PRG_A.fbAx", to: "App.PRG_Main.fbAy" },
+      { from: "App.PRG_A.fbA", to: "App.PRG_Main.fbB" },
+      { from: "App.PRG_A", to: "App.PRG_Main" },
+    ]);
   });
 });

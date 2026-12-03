@@ -335,4 +335,32 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     expect(await text("GVL_B")).toMatch(/bD : BOOL;\s*bE : BOOL;/);
     await builds();
   }, LONG);
+
+  it("batch: a channel mapped through two renamed variables gets both new names", async () => {
+    await ok("batch", {
+      calls: [
+        { action: "create_object", args: { kind: "dut", name: "ST_Io2", declaration: "TYPE ST_Io2 :\nSTRUCT\n    wA : WORD;\n    wB : WORD;\nEND_STRUCT\nEND_TYPE" } },
+        { action: "create_object", args: { kind: "function_block", name: "FB_Io2", declaration: "FUNCTION_BLOCK FB_Io2\nVAR\n    stRec : ST_Io2;\nEND_VAR", implementation: "stRec.wB := stRec.wA;" } },
+        { action: "create_object", args: { kind: "program", name: "PRG_Io2", declaration: "PROGRAM PRG_Io2\nVAR\n    fbIo : FB_Io2;\nEND_VAR", implementation: "fbIo();" } },
+      ],
+    });
+    await ok("configure_task", { name: "MainTask", add_calls: ["PRG_Io2"] });
+    const eth = /^\s*(\S*Ethernet\S*)/m.exec(await ok("get_devices", { io: false }))?.[1];
+    const params = await ok("device_parameters", { device: `/PLCWinNT/${eth}/MB_Server`, channels: true, depth: 1 });
+    const key = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[2\]/m.exec(params)?.[1];
+    expect(key, params).toBeTruthy();
+    await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key, variable: "Application.PRG_Io2.fbIo.stRec.wA" }] });
+    await builds();
+    const r = await ok("rename_symbol", {
+      renames: [
+        { kind: "variable", owner: "PRG_Io2", name: "fbIo", newName: "fbIn" },
+        { kind: "variable", owner: "FB_Io2", name: "stRec", newName: "stR" },
+      ],
+      check: true,
+    });
+    expect(r).toMatch(/Application\.PRG_Io2\.fbIo\.stRec\.wA -> Application\.PRG_Io2\.fbIn\.stR\.wA/);
+    expect(r).toMatch(/Build checked: no new errors\./);
+    expect(await ok("get_devices")).toMatch(/PRG_Io2\.fbIn\.stR\.wA/);
+    await builds();
+  }, LONG);
 });
