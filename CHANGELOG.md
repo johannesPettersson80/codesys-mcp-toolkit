@@ -7,13 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-04
+
 ### Added
 
 - `trace_setup` builds trace diagrams: `diagrams: [{name, axisLabel?, fixed?: {min, max, tick?},
   variables: [{name, color?, type?}]}]`. Each diagram gets its own variables, colours
   (`#RRGGBB` or ARGB) and graph types (`LINES`, `STEPS`, ...), and optionally a fixed y axis.
   `variables` alone works as before. A new trace is switched out of CODESYS's legacy layout
-  first, as the trace editor does, since diagrams can't be added there. Thanks @jblom-vt (#26).
+  first, as the trace editor does, since diagrams can't be added there
+  ([#26](https://github.com/johannesPettersson80/codesys-mcp-toolkit/pull/26) by @jblom-vt).
 - `trace_setup` `bufferSize`: the number of samples the trace keeps, set on the trace's record
   (the trace scripting of CODESYS V3.5 SP21 has no property for it).
 - `trace_setup` `inPlace: true`: edits an existing trace instead of replacing it, so its task,
