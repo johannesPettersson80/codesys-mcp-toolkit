@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `trace_setup` accepts up to 200 variables (was 20).
 
+### Fixed
+
+- `checkpoint` and `get_changes` listed the panel's own review baseline (`review`) next to
+  your checkpoints, depending on timing, and `checkpoint` could overwrite it. It is no longer
+  listed, and the name is refused.
+
 ## [2.15.1] - 2026-12-03
 
 ### Fixed

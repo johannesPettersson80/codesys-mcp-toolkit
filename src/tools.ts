@@ -25,7 +25,7 @@ import * as z from "zod/v4";
 import { BridgeError, type CodesysBridge } from "./bridge/bridge.js";
 import { buildOutline, ioList, type OutlineTask } from "./codesys/outline.js";
 import { describeDevices, deviceSubtree, mappedChannels, parseIoMappingCsv, shortVariable, type DeviceInfo } from "./codesys/devices.js";
-import { diffObjects, formatDiff, lineDiff, snapshot, type ChangeStore, type SnapObject } from "./codesys/changes.js";
+import { diffObjects, formatDiff, lineDiff, REVIEW, snapshot, type ChangeStore, type SnapObject } from "./codesys/changes.js";
 import { parseDeclaration } from "./codesys/decl.js";
 import type { ProjectCache } from "./codesys/cache.js";
 import { browseCacheFile, describeBrowse, newestLibrary, readBrowseCache, type BrowseEntry, type InstalledLibrary } from "./codesys/library-browse.js";
@@ -1111,6 +1111,9 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
     if (!ctx.project) throw new Error("No project is open. Call open_project first.");
     return { store: ctx.changes, project: ctx.project.path };
   };
+  /** The checkpoints the user and Claude made: not the panel's review baseline, which is saved
+   * just after session-start (so listing it made the answers depend on timing). */
+  const userCheckpoints = async (s: ChangeStore, project: string) => (await s.list(project)).filter((c) => c.name.toLowerCase() !== REVIEW);
 
   reg(
     "checkpoint",
@@ -1123,9 +1126,10 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
       run(ctx, async () => {
         const { store: s, project } = store();
         if (!name) {
-          const list = await s.list(project);
+          const list = await userCheckpoints(s, project);
           return list.length ? list.map((c) => `${c.name}  ${c.at}  (${c.objects} objects)`).join("\n") : "No checkpoints yet.";
         }
+        if (name.toLowerCase() === REVIEW) throw new Error(`'${REVIEW}' is the panel's own review baseline; pick another name.`);
         const cp = await s.save(project, name, await exportNodes());
         return `Checkpoint '${name}' saved (${cp.objects.length} objects).`;
       }),
@@ -1144,7 +1148,7 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
         const name = since ?? "session-start";
         const cp = await s.load(project, name);
         if (!cp) {
-          const list = await s.list(project);
+          const list = await userCheckpoints(s, project);
           return `No checkpoint '${name}'.${list.length ? ` Checkpoints: ${list.map((c) => c.name).join(", ")}.` : ""}`;
         }
         const now = snapshot(await exportNodes());

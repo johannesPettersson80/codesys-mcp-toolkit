@@ -345,7 +345,10 @@ describe("project tools over MCP (fake CODESYS)", () => {
     expect((await call("get_changes")).text).toMatch(/No changes since 'session-start'/);
     expect((await call("read_objects", { paths: ["PLC_PRG"] })).text).toBe(before);
     expect((await call("checkpoint")).text).toMatch(/session-start/);
-    expect((await call("get_changes", { since: "nope" })).text).toMatch(/No checkpoint 'nope'\. Checkpoints: session-start/);
+    expect((await call("get_changes", { since: "nope" })).text).toMatch(/No checkpoint 'nope'\. Checkpoints: session-start\.$/);
+    // The panel's review baseline is saved just after session-start: never listed, never overwritten.
+    expect((await call("checkpoint")).text).not.toMatch(/review/);
+    expect((await call("checkpoint", { name: "Review" })).text).toMatch(/'review' is the panel's own review baseline/);
   });
 
   it("takes kind on create_graphical when it matches the body", async () => {
