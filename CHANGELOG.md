@@ -12,11 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `trace_setup` builds trace diagrams: `diagrams: [{name, axisLabel?, fixed?: {min, max, tick?},
   variables: [{name, color?, type?}]}]`. Each diagram gets its own variables, colours
   (`#RRGGBB` or ARGB) and graph types (`LINES`, `STEPS`, ...), and optionally a fixed y axis.
-  `variables` alone works as before. Checked against the trace script driver of CODESYS V3.5 SP21.
-- `trace_setup` `bufferSize`: set when the trace scripting offers a buffer size; otherwise the
-  result says it wasn't set (CODESYS V3.5 SP21 has no such property).
+  `variables` alone works as before. A new trace is switched out of CODESYS's legacy layout
+  first, as the trace editor does, since diagrams can't be added there. Thanks @jblom-vt (#26).
+- `trace_setup` `bufferSize`: the number of samples the trace keeps, set on the trace's record
+  (the trace scripting of CODESYS V3.5 SP21 has no property for it).
 - `trace_setup` `inPlace: true`: edits an existing trace instead of replacing it, so its task,
-  buffer size, trigger and record condition are kept; only the variables and diagrams change.
+  every-n-cycles, buffer size, trigger and record condition are kept unless given; only the
+  variables and diagrams change. Works on traces in the legacy layout too. An unknown graph
+  type is refused before the trace is touched.
+- Live test for traces on CODESYS (`test/live/trace.live.test.ts`).
 
 ### Changed
 

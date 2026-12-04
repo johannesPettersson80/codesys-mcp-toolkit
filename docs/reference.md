@@ -58,7 +58,7 @@ panel to one tool.
 | `device_parameters` | A device's parameters and I/O channels from its device description, the device's own and its connectors' (keys like `c1/4`, nested elements `c0/1000/1000_0_0_0`): name, type, value and unit, the choices of an enumeration, read-only marks, and each channel's mapped variable and IEC address. `depth` limits nesting (default: one level, so registers but not their bits), `filter` and `channels` narrow it. |
 | `configure_device` | Set parameters (`values: {key: value}`, an enumeration by identifier or name; arrays as `[192, 168, 1, 20]`) and map channels (`mappings: [{channel, variable, address?}]`: an existing variable as `Application.GVL_IO.xValve`, or a plain name for CODESYS to create; `""` unmaps; `address` fixes the IEC address, `null` makes it automatic). Offline; compile afterwards. |
 | `checkpoint` / `get_changes` / `revert_object` | Snapshots of the project's ST, and of graphical bodies as PLCopenXML (one is taken automatically when a project is opened: `session-start`), what changed since one (with a line diff per object), and putting an object back, including its methods and properties. A deleted SFC, CFC, LD or FBD object is re-imported from its XML. |
-| `trace_setup` / `trace_record` | CODESYS Trace in the simulation: set up the variables to record every cycle of a task (before `codesys_sim_start`), then record for some seconds. Returns a summary per variable (BOOL edges with times, min and max with times), a table and a chart image. |
+| `trace_setup` / `trace_record` | CODESYS Trace in the simulation: set up the variables to record every cycle of a task (before `codesys_sim_start`), with diagrams if you like (see [Trace](#trace)), then record for some seconds. Returns a summary per variable (BOOL edges with times, min and max with times), a table and a chart image. |
 | `breakpoint_set` / `breakpoint_clear` / `debug_status` / `debug_step` / `debug_continue` | Debugging in the simulation through CODESYS's breakpoint manager: a breakpoint at a line of a POU's implementation (with the instance for a function block), where the simulation is halted (POU, line, code), step over, into or out, and continue. Values are read with `codesys_sim_read` while halted. While halted, `debug_status` also shows the call stack (innermost first). |
 | `breakpoint_on_change` | A data breakpoint: the simulation halts right after a statement writes the variable, optionally only when a condition holds (CODESYS then checks it on every write, which slows the simulation). The size comes from the variable's type; elementary variables only. |
 | `watch` | A watch list in the simulation: `add`, `remove`, `clear`, then one read of all expressions, each marked with its value at the previous read. `samples` > 1 reads several times (`every` ms apart) and reports min, max and the number of changes. |
@@ -114,7 +114,8 @@ action that can't work there says so instead of failing halfway.
 | SFC branches, CFC, `compare_sources` | not checked | yes | not checked |
 | Page-oriented CFC, CFC positions and connection marks; reading them back | yes | not checked | not checked |
 | Reading LD, FBD, SFC as a description, `replace` | yes | yes | not checked |
-| `trace_setup`, `trace_record` | yes (probe) | yes | not checked |
+| `trace_setup`, `trace_record` | yes | yes | not checked |
+| `trace_setup` diagrams, `inPlace`, `bufferSize` | yes | not checked | not checked |
 | Debugging (breakpoints, stepping, call stack) | yes (probe) | yes | not checked |
 | `breakpoint_on_change`, `watch` | not checked | yes | not checked |
 | `find_library`, `pin_library` | not checked | yes | not checked |
@@ -170,6 +171,59 @@ Pass `check_all: false` for CODESYS's plain build.
 scripting can't remove one: `remove()` leaves the call in place. The action
 says so, and you remove it in CODESYS (Task Configuration > the task > select
 the call > Remove Call).
+
+## Trace
+
+`trace_setup` takes either `variables` (a list of names, shown in CODESYS's
+default layout) or `diagrams`, which builds the trace's diagrams as well:
+
+```json
+{
+  "action": "trace_setup",
+  "args": {
+    "name": "Trace_Pump",
+    "everyNCycles": 1,
+    "bufferSize": 5000,
+    "diagrams": [
+      {
+        "name": "Speed",
+        "axisLabel": "rpm",
+        "fixed": { "min": 0, "max": 3000, "tick": 500 },
+        "variables": [
+          { "name": "PLC_PRG.rSpeedSet", "color": "#1F77B4" },
+          { "name": "PLC_PRG.rSpeedAct", "color": "#FF7F0E" }
+        ]
+      },
+      {
+        "name": "State",
+        "variables": [{ "name": "PLC_PRG.xRunning", "color": "#2CA02C", "type": "STEPS" }]
+      }
+    ]
+  }
+}
+```
+
+- `fixed` gives the y axis a fixed range (`min`, `max`, and `tick`, the distance
+  between tick marks), so recordings can be compared; leave it out for
+  automatic scaling. `axisLabel` is the text on the y axis.
+- `color` is `#RRGGBB`, `#AARRGGBB` or an ARGB number. `type` is the graph type:
+  `LINES` (the default), `STEPS`, `POINTS`, `CROSSES`, `LINES_POINTS`,
+  `LINES_CROSSES`, `STEPS_POINTS`, `STEPS_CROSSES`, `CIRCLE_CROSSES`,
+  `BOXPOINTS` or `CURVES`.
+- `bufferSize` is the number of samples the trace keeps (CODESYS's default is 100).
+- Up to 200 variables in all.
+- `trace_setup` replaces a trace of the same name. With `inPlace: true` it edits
+  that trace instead: only its variables and diagrams are replaced. Its task,
+  every-n-cycles and buffer size stay unless you give them, and its trigger and
+  record condition stay too; the answer lists what was kept. If there is no
+  trace of that name yet, it is created. `variables` without `diagrams` then go
+  into one diagram.
+
+A trace that CODESYS's trace scripting creates is in its older "legacy" layout,
+where diagrams can't be added. CODESYS's trace editor switches a trace to
+diagrams when it opens it; `trace_setup` does the same before it builds
+diagrams. The buffer size is set on the trace's record, because the trace
+scripting of V3.5 SP21 has no property for it.
 
 ## CODESYS simulation
 

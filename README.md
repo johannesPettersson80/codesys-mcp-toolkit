@@ -133,53 +133,6 @@ operation. [The reference](docs/reference.md) describes each one.
 `batch` runs up to 50 actions in one call, which is much faster than separate
 calls.
 
-### Trace diagrams
-
-`trace_setup` takes either `variables` (a list of names, recorded in one default
-diagram) or `diagrams`, which builds the trace's diagrams as well:
-
-```json
-{
-  "action": "trace_setup",
-  "args": {
-    "name": "Trace_Pump",
-    "everyNCycles": 1,
-    "bufferSize": 5000,
-    "diagrams": [
-      {
-        "name": "Speed",
-        "axisLabel": "rpm",
-        "fixed": { "min": 0, "max": 3000, "tick": 500 },
-        "variables": [
-          { "name": "PLC_PRG.rSpeedSet", "color": "#1F77B4" },
-          { "name": "PLC_PRG.rSpeedAct", "color": "#FF7F0E" }
-        ]
-      },
-      {
-        "name": "State",
-        "variables": [{ "name": "PLC_PRG.xRunning", "color": "#2CA02C", "type": "STEPS" }]
-      }
-    ]
-  }
-}
-```
-
-- `fixed` gives the y axis a fixed range (`min`, `max`, and `tick`, the distance
-  between tick marks), so recordings can be compared; leave it out for
-  automatic scaling. `axisLabel` is the text on the y axis.
-- `color` is `#RRGGBB`, `#AARRGGBB` or an ARGB number; `type` is the graph type
-  (`LINES`, the default, `STEPS`, `LINES_POINTS`, `LINES_CROSSES`,
-  `STEPS_POINTS`, `STEPS_CROSSES`, `CIRCLE_CROSSES`).
-- Up to 200 variables in all.
-- `trace_setup` replaces a trace of the same name. With `inPlace: true` it edits
-  that trace instead: only its variables and diagrams are replaced, and its
-  task (unless you give `task`), buffer size, trigger and record condition
-  stay as they are. If there is no trace of that name yet, it is created.
-  `variables` without `diagrams` then go into one diagram.
-- `bufferSize` is set only if CODESYS's trace scripting offers it; CODESYS
-  V3.5 SP21 does not, and the result then says so (set it in the trace's
-  configuration dialog).
-
 Some actions go beyond what CODESYS's scripting API documents and use CODESYS's
 own services inside the IDE: `get_signature`, `find_references`,
 `rename_symbol`, `trace_setup`, `trace_record`, the debug actions,

@@ -145,16 +145,15 @@ describe("trace_setup arguments", () => {
       task: "MainTask",
       variables: ["a", "b"],
       diagrams: [{ name: "D1", fixed: true, variables: ["a"] }, { name: "D2", fixed: false, variables: ["b"] }],
-      buffer: { set: false, reason: "no buffer size property" },
     });
     expect(t).toContain("Trace T records 2 variable(s) in task MainTask.");
     expect(t).toContain("Diagram D1 (fixed y axis): a");
     expect(t).toContain("Diagram D2 (automatic y axis): b");
-    expect(t).toContain("Buffer size not set: no buffer size property");
-    expect(traceSetupText({ name: "T", task: "M", variables: ["a"], buffer: { set: true, property: "buffer_size", value: 100 } })).toContain("Buffer size set to 100 samples (buffer_size).");
-    const e = traceSetupText({ name: "T", task: "M", variables: ["a"], edited: true, kept: { task_name: "M", trigger_enabled: true, record_condition: "PLC_PRG.xRec" } });
+    expect(t).not.toContain("Buffer size");
+    expect(traceSetupText({ name: "T", task: "M", variables: ["a"], buffer: { set: true, value: 5000 } })).toContain("Buffer size set to 5000 samples.");
+    const e = traceSetupText({ name: "T", task: "M", variables: ["a"], edited: true, kept: { buffer_size: 100, record_condition: "PLC_PRG.xRec", task_name: "M", trigger_enabled: true } });
     expect(e).toContain("Trace T (edited in place) records 1 variable(s)");
-    expect(e).toContain("Kept: trigger_enabled = true, record_condition = PLC_PRG.xRec; the buffer size is unchanged.");
+    expect(e).toContain("Kept: trigger_enabled = true, record_condition = PLC_PRG.xRec, buffer_size = 100.");
     expect(traceSetupArgs({ variables: ["a"], name: "T", inPlace: true }, true).in_place).toBe(true);
     expect("in_place" in traceSetupArgs({ variables: ["a"], name: "T" }, true)).toBe(false);
   });

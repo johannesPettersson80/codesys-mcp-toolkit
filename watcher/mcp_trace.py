@@ -32,8 +32,53 @@ def _first_task(c):
     return None
 
 
-# Names CODESYS might give a trace's buffer size (the 3.5.21 script driver has none).
-_BUFFER_ATTRS = ("buffer_size", "buffer_entries", "number_of_buffer_entries", "buffer_samples")
+def _flags():
+    from System.Reflection import BindingFlags as BF
+    return BF.Instance | BF.Public | BF.NonPublic
+
+
+def _record_edit(c, name, diagrams, buffer_size):
+    """Changes what the trace script driver can't reach, on the trace's own record:
+    - diagrams: a trace made by trace.create (or by CODESYS before diagrams existed) is in
+      legacy mode, where diagrams can't be added or cleared. CODESYS's trace editor
+      switches it with AssureDiagramConfiguration when it opens the trace; done here.
+    - buffer_size: the record's uiBufferEntries (the script driver of 3.5.21 has no property).
+    Returns the buffer size set, or None."""
+    obj = _find(c, name)
+    try:
+        import System
+    except ImportError:
+        return obj.fake_record_edit(diagrams, buffer_size)  # the test fake
+    import mcp_visu
+    mgr = mcp_visu._object_mgr()
+    mo = mgr.GetObjectToModify(c.proj.handle, obj.guid)
+    ok = False
+    try:
+        rec = mo.Object.Record
+        if diagrams:
+            m = rec.GetType().GetMethod("AssureDiagramConfiguration", _flags())
+            if m is None:
+                raise OpError("unavailable", "This CODESYS's trace can't be switched to diagrams from a script; open %s once in the trace editor and try again." % name)
+            m.Invoke(rec, None)
+        if buffer_size:
+            rec.uiBufferEntries = System.UInt32(int(buffer_size))
+        ok = True
+    finally:
+        mgr.SetObject(mo, ok, None)
+    return int(buffer_size) if buffer_size else None
+
+
+def _buffer_entries(c, name):
+    obj = _find(c, name)
+    try:
+        import System  # noqa: F401
+    except ImportError:
+        return getattr(obj, "buffer_entries", None)
+    try:
+        import mcp_visu
+        return int(mcp_visu._object_mgr().GetObjectToRead(c.proj.handle, obj.guid).Object.Record.uiBufferEntries)
+    except Exception:
+        return None
 
 
 def _enum(sample, value, what):
@@ -88,20 +133,13 @@ def _add_diagram(tr, spec):
     return {"name": spec["name"], "fixed": bool(fixed), "variables": names}
 
 
-def _set_buffer(tr, size):
-    for a in _BUFFER_ATTRS:
-        if hasattr(tr, a):
-            setattr(tr, a, int(size))
-            return {"set": True, "property": a, "value": int(size)}
-    seen = sorted(n for n in dir(tr) if "buffer" in n.lower() or "sample" in n.lower())
-    return {"set": False, "reason": "This CODESYS's trace scripting has no buffer size property%s; set it in the trace configuration dialog." % (
-        " (found: %s)" % ", ".join(seen) if seen else "")}
-
-
-def _kept(tr):
-    """What an edited trace keeps, for the answer (best effort: names vary by version)."""
+def _kept(c, name, tr, given):
+    """What an edited trace keeps, for the answer (best effort: names vary by version).
+    Settings this call changes (given) are left out."""
     out = {}
-    for a in ("task_name", "every_n_cycles", "trigger_enabled", "trigger_variable", "record_condition", "post_trigger_samples"):
+    for a in ("every_n_cycles", "trigger_enabled", "trigger_variable", "record_condition", "post_trigger_samples"):
+        if a in given:
+            continue
         try:
             v = getattr(tr, a)
         except Exception:
@@ -110,6 +148,10 @@ def _kept(tr):
             out[a] = "(none)"  # shown too, so the answer proves it was kept
         elif v is not None and v != "":
             out[a] = v if isinstance(v, (bool, int, float)) else str(v)
+    if "buffer_size" not in given:
+        n = _buffer_entries(c, name)
+        if n is not None:
+            out["buffer_size"] = n
     return out
 
 
@@ -120,21 +162,23 @@ def op_trace_setup(args):
     name = args["name"]
     task = args.get("task")
     diagrams = args.get("diagrams") or []
+    buffer_size = args.get("buffer_size")
     old = _find(c, name)
-    tr = None
-    if args.get("in_place") and old is not None:
-        if not (hasattr(old, "variable_list") and hasattr(old, "diagrams")):
+    edited = bool(args.get("in_place") and old is not None)
+    if edited:
+        if not getattr(old, "is_trace_object", False):
             raise OpError("bad_args", "%s is not a trace object; pick another name or leave out inPlace." % name)
-        tr = old
+        if not diagrams:
+            # The old diagrams go with their variables: one diagram for the list.
+            diagrams = [{"name": "Diagram", "variables": [{"name": v} for v in args["variables"]]}]
+        _record_edit(c, name, True, buffer_size)
+        tr = _find(c, name)
         if task:
             tr.task_name = task
         else:
             task = str(tr.task_name)
         tr.diagrams.clear()
         tr.variable_list.clear()
-        if not diagrams:
-            # The old diagrams were cleared with their variables: one diagram for the list.
-            diagrams = [{"name": "Diagram", "variables": [{"name": v} for v in args["variables"]]}]
     else:
         if old is not None:
             old.remove()
@@ -143,14 +187,11 @@ def op_trace_setup(args):
             if t is None:
                 raise OpError("not_found", "The application has no task to record in.")
             task = name_of(t)
-        tr = se.trace.create(c.app, name, task)
-        if diagrams:
-            # A new trace comes with one empty default diagram: replace it.
-            try:
-                tr.diagrams.clear()
-            except Exception:
-                pass
-    out = {"name": name, "task": task, "edited": tr is old}
+        se.trace.create(c.app, name, task)
+        if diagrams or buffer_size:
+            _record_edit(c, name, bool(diagrams), buffer_size)
+        tr = _find(c, name)
+    out = {"name": name, "task": task, "edited": edited}
     if diagrams:
         out["diagrams"] = [_add_diagram(tr, d) for d in diagrams]
         variables = [n for d in out["diagrams"] for n in d["variables"]]
@@ -165,10 +206,10 @@ def op_trace_setup(args):
             tr.every_n_cycles = int(args["every_n_cycles"])
         except Exception:
             pass
-    if args.get("buffer_size"):
-        out["buffer"] = _set_buffer(tr, args["buffer_size"])
-    if out["edited"]:
-        out["kept"] = _kept(tr)
+    if buffer_size:
+        out["buffer"] = {"set": True, "value": int(buffer_size)}
+    if edited:
+        out["kept"] = _kept(c, name, tr, [k for k in ("every_n_cycles", "buffer_size") if args.get(k)])
     out["saved"] = c.save_if(args)
     return out
 

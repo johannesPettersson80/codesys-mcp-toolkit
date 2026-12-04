@@ -110,7 +110,8 @@ export function argb(color: string | number): number {
 
 const traceColor = z.union([z.number().int().min(0).max(0xffffffff), z.string().regex(/^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/, "a colour is #RRGGBB, #AARRGGBB or an ARGB number")]);
 
-export const TRACE_GRAPH_TYPES = ["LINES", "STEPS", "LINES_POINTS", "LINES_CROSSES", "STEPS_POINTS", "STEPS_CROSSES", "CIRCLE_CROSSES"] as const;
+/** The GraphType names of CODESYS's trace (V3.5 SP21). Checked here, before the trace is touched. */
+export const TRACE_GRAPH_TYPES = ["LINES", "STEPS", "POINTS", "CROSSES", "LINES_POINTS", "LINES_CROSSES", "STEPS_POINTS", "STEPS_CROSSES", "CIRCLE_CROSSES", "BOXPOINTS", "CURVES"] as const;
 
 const traceDiagram = z.object({
   name: z.string().min(1),
@@ -125,7 +126,12 @@ const traceDiagram = z.object({
       z.object({
         name: z.string().min(1),
         color: traceColor.optional().describe("e.g. '#1F77B4' or an ARGB number"),
-        type: z.string().transform((t) => t.toUpperCase()).optional().describe(`Graph type: ${TRACE_GRAPH_TYPES.join(", ")} (default LINES; STEPS suits BOOLs and slow values)`),
+        type: z
+          .string()
+          .transform((t) => t.toUpperCase())
+          .pipe(z.enum(TRACE_GRAPH_TYPES, { error: `a graph type is one of ${TRACE_GRAPH_TYPES.join(", ")}` }))
+          .optional()
+          .describe(`Graph type: ${TRACE_GRAPH_TYPES.join(", ")} (default LINES; STEPS suits BOOLs and slow values)`),
       }),
     )
     .min(1),
@@ -138,7 +144,7 @@ export interface TraceSetupResult {
   task: string;
   variables: string[];
   diagrams?: { name: string; fixed: boolean; variables: string[] }[];
-  buffer?: { set: boolean; property?: string; value?: number; reason?: string };
+  buffer?: { set: boolean; value?: number };
   edited?: boolean;
   kept?: Record<string, string | number | boolean>;
 }
@@ -168,12 +174,18 @@ export function traceSetupArgs(
   };
 }
 
+const KEPT_ORDER = ["every_n_cycles", "trigger_enabled", "trigger_variable", "record_condition", "post_trigger_samples", "buffer_size"];
+
 export function traceSetupText(r: TraceSetupResult): string {
   const lines = [`Trace ${r.name} ${r.edited ? "(edited in place) " : ""}records ${r.variables.length} variable(s) in task ${r.task}.`];
-  const kept = Object.entries(r.kept ?? {}).filter(([k]) => k !== "task_name");
-  if (r.edited) lines.push(`Kept: ${kept.length ? kept.map(([k, v]) => `${k} = ${v}`).join(", ") : "its settings"}; the buffer size is unchanged.`);
+  // A fixed order: the watcher's dict (IronPython 2.7) has none.
+  const rank = (k: string) => (KEPT_ORDER.indexOf(k) + KEPT_ORDER.length + 1) % (KEPT_ORDER.length + 1);
+  const kept = Object.entries(r.kept ?? {})
+    .filter(([k]) => k !== "task_name")
+    .sort(([a], [b]) => rank(a) - rank(b));
+  if (r.edited) lines.push(`Kept: ${kept.length ? kept.map(([k, v]) => `${k} = ${v}`).join(", ") : "its other settings"}.`);
   for (const d of r.diagrams ?? []) lines.push(`Diagram ${d.name} (${d.fixed ? "fixed y axis" : "automatic y axis"}): ${d.variables.join(", ")}`);
-  if (r.buffer) lines.push(r.buffer.set ? `Buffer size set to ${r.buffer.value} samples (${r.buffer.property}).` : `Buffer size not set: ${r.buffer.reason}`);
+  if (r.buffer?.set) lines.push(`Buffer size set to ${r.buffer.value} samples.`);
   lines.push("Start the simulation (codesys_sim_start, codesys_sim_control run), drive the inputs, then call trace_record.");
   return lines.join("\n");
 }
@@ -184,7 +196,7 @@ export function registerTraceActions(reg: RegisterAction, ctx: AppContext, run: 
     "trace_setup",
     {
       description:
-        "Set up a CODESYS trace (before codesys_sim_start: it is part of the project): the variables to record every cycle of a task. Then start the simulation and call trace_record. Replaces a trace of the same name, or with inPlace: true edits it and keeps its trigger, record condition and buffer size. Give either variables (one default diagram) or diagrams: each diagram has its own variables, colours, graph types and an optional fixed y axis (min, max, tick distance), so recordings can be compared.",
+        "Set up a CODESYS trace (before codesys_sim_start: it is part of the project): the variables to record every cycle of a task. Then start the simulation and call trace_record. Replaces a trace of the same name, or with inPlace: true edits it and keeps its trigger, record condition and buffer size. Give either variables (CODESYS's default layout) or diagrams: each diagram has its own variables, colours, graph types and an optional fixed y axis (min, max, tick distance), so recordings can be compared.",
       inputSchema: z
         .object({
           variables: z.array(z.string()).min(1).max(MAX_TRACE_VARIABLES).optional().describe("e.g. ['PLC_PRG.rLevel', 'PLC_PRG.fbPump.xRunning']; not needed with diagrams"),
@@ -192,8 +204,8 @@ export function registerTraceActions(reg: RegisterAction, ctx: AppContext, run: 
           name: z.string().default("Trace_MCP"),
           task: z.string().optional().describe("Task to sample in (default: the first task)"),
           everyNCycles: z.number().int().min(1).max(1000).optional().describe("Record every n-th cycle"),
-          bufferSize: z.number().int().min(1).optional().describe("Samples to keep in the trace buffer, if this CODESYS's trace scripting can set it (the result says so)"),
-          inPlace: z.boolean().optional().describe("Edit an existing trace of this name instead of replacing it: only its variables and diagrams change; task (unless given), buffer size, trigger and record condition stay. Creates the trace if there is none"),
+          bufferSize: z.number().int().min(1).max(10_000_000).optional().describe("Samples to keep in the trace buffer (CODESYS's default is 100)"),
+          inPlace: z.boolean().optional().describe("Edit an existing trace of this name instead of replacing it: only its variables and diagrams change; its task, every-n-cycles and buffer size (each unless given), trigger and record condition stay. Creates the trace if there is none"),
         })
         .refine((a) => a.variables || a.diagrams, { message: "Give variables or diagrams" })
         .refine((a) => !a.diagrams || a.diagrams.reduce((n, d) => n + d.variables.length, 0) <= MAX_TRACE_VARIABLES, {

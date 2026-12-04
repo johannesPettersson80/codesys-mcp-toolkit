@@ -140,7 +140,8 @@ describe("MCP tools over the real watcher", () => {
     expect(r.text).toContain("Trace Trace_Plain records 2 variable(s) in task MainTask.");
     const t = savedTrace("Trace_Plain");
     expect(t.variables.map((v: { name: string }) => v.name)).toEqual(["PLC_PRG.nCount", "GVL_IO.rLevel"]);
-    expect(t.diagrams).toHaveLength(1);
+    // Left as trace.create makes it (legacy mode, no diagrams), as before diagrams existed.
+    expect(t).toMatchObject({ legacy: true, diagrams: [], buffer_entries: 100 });
   });
 
   it("builds trace diagrams with fixed axes, colours and graph types", async () => {
@@ -155,8 +156,10 @@ describe("MCP tools over the real watcher", () => {
     expect(r.isError).toBe(false);
     expect(r.text).toContain("Diagram Level (fixed y axis): GVL_IO.rLevel");
     expect(r.text).toContain("Diagram Count (automatic y axis): PLC_PRG.nCount");
-    expect(r.text).toContain("Buffer size not set: This CODESYS's trace scripting has no buffer size property");
+    expect(r.text).toContain("Buffer size set to 4000 samples.");
     const t = savedTrace("Trace_Diagrams");
+    // Switched out of legacy mode first: the fake, like CODESYS, refuses diagrams there.
+    expect(t).toMatchObject({ legacy: false, buffer_entries: 4000 });
     expect(t.variables).toEqual([
       { name: "GVL_IO.rLevel", color: 0xff1f77b4, type: "LINES", enabled: true },
       { name: "PLC_PRG.nCount", color: 0xffff7f0e, type: "STEPS", enabled: true },
@@ -178,8 +181,9 @@ describe("MCP tools over the real watcher", () => {
     });
     expect(r.isError).toBe(false);
     expect(r.text).toContain("Trace Trace_Diagrams (edited in place) records 1 variable(s) in task MainTask.");
-    expect(r.text).toContain("Kept: every_n_cycles = 1, trigger_enabled = false, record_condition = (none); the buffer size is unchanged.");
+    expect(r.text).toContain("Kept: every_n_cycles = 1, trigger_enabled = false, record_condition = (none), buffer_size = 4000.");
     const t = savedTrace("Trace_Diagrams");
+    expect(t.buffer_entries).toBe(4000);
     expect(t.guid).toBe(before.guid);
     expect(t.variables.map((v: { name: string }) => v.name)).toEqual(["PLC_PRG.nCount"]);
     expect(t.diagrams.map((d: { name: string }) => d.name)).toEqual(["Only"]);
@@ -190,6 +194,23 @@ describe("MCP tools over the real watcher", () => {
     const p = savedTrace("Trace_Diagrams");
     expect(p.guid).toBe(before.guid);
     expect(p.diagrams).toEqual([expect.objectContaining({ name: "Diagram", variables: ["GVL_IO.rLevel", "PLC_PRG.nCount"] })]);
+
+    // What this call sets isn't reported as kept.
+    const s = await call("trace_setup", { name: "Trace_Diagrams", inPlace: true, everyNCycles: 5, bufferSize: 800, variables: ["PLC_PRG.nCount"] });
+    expect(s.text).toContain("Kept: trigger_enabled = false, record_condition = (none).");
+    expect(s.text).toContain("Buffer size set to 800 samples.");
+    expect(savedTrace("Trace_Diagrams")).toMatchObject({ every_n_cycles: 5, buffer_entries: 800 });
+
+    // A trace in legacy mode (made by trace_setup before diagrams) is switched, then edited.
+    const l = await call("trace_setup", { name: "Trace_Plain", inPlace: true, diagrams: [{ name: "Level", variables: [{ name: "GVL_IO.rLevel" }] }] });
+    expect(l.isError, l.text).toBe(false);
+    expect(savedTrace("Trace_Plain")).toMatchObject({ legacy: false, variables: [expect.objectContaining({ name: "GVL_IO.rLevel" })] });
+
+    // An unknown graph type is refused before the trace is touched.
+    const bad = await call("trace_setup", { name: "Trace_Plain", inPlace: true, diagrams: [{ name: "X", variables: [{ name: "PLC_PRG.nCount", type: "zigzag" }] }] });
+    expect(bad.isError).toBe(true);
+    expect(bad.text).toContain("a graph type is one of LINES, STEPS");
+    expect(savedTrace("Trace_Plain").diagrams.map((d: { name: string }) => d.name)).toEqual(["Level"]);
 
     // No trace of that name yet: inPlace creates it.
     const n = await call("trace_setup", { name: "Trace_New", inPlace: true, variables: ["PLC_PRG.nCount"] });
