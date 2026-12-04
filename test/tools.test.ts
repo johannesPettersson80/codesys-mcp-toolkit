@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
@@ -7,6 +8,14 @@ import { fakeBridge, fakeProjectFile, tempDir, viaCodesys } from "./helpers.js";
 
 let client: Client;
 let ctx: AppContext;
+
+/** A trace as the fake project saved it (autosave is on). */
+function savedTrace(name: string) {
+  type Node = { name: string; children: Node[]; trace?: any };
+  const find = (n: Node): Node | undefined => (n.name === name && n.trace ? n : n.children.map(find).find(Boolean));
+  const roots = JSON.parse(readFileSync(ctx.project!.path, "utf8")).roots as Node[];
+  return roots.map(find).find(Boolean)!.trace;
+}
 
 async function call(name: string, args: Record<string, unknown> = {}) {
   const r = (await client.callTool(viaCodesys(name, args))) as { content: { type: string; text: string }[]; isError?: boolean };
@@ -123,6 +132,81 @@ describe("MCP tools over the real watcher", () => {
     const r = await call("open_project", { path: fakeProjectFile() });
     expect(r.isError).toBe(false);
     expect(r.text).toMatch(/Opened: .*Sample\.project\. Active application: Application/);
+  });
+
+  it("sets up a trace with plain variables as before", async () => {
+    const r = await call("trace_setup", { variables: ["PLC_PRG.nCount", "GVL_IO.rLevel"], name: "Trace_Plain" });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("Trace Trace_Plain records 2 variable(s) in task MainTask.");
+    const t = savedTrace("Trace_Plain");
+    expect(t.variables.map((v: { name: string }) => v.name)).toEqual(["PLC_PRG.nCount", "GVL_IO.rLevel"]);
+    expect(t.diagrams).toHaveLength(1);
+  });
+
+  it("builds trace diagrams with fixed axes, colours and graph types", async () => {
+    const r = await call("trace_setup", {
+      name: "Trace_Diagrams",
+      bufferSize: 4000,
+      diagrams: [
+        { name: "Level", axisLabel: "mm", fixed: { min: 0, max: 1000, tick: 100 }, variables: [{ name: "GVL_IO.rLevel", color: "#1F77B4" }] },
+        { name: "Count", variables: [{ name: "PLC_PRG.nCount", color: 0xffff7f0e, type: "steps" }] },
+      ],
+    });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("Diagram Level (fixed y axis): GVL_IO.rLevel");
+    expect(r.text).toContain("Diagram Count (automatic y axis): PLC_PRG.nCount");
+    expect(r.text).toContain("Buffer size not set: This CODESYS's trace scripting has no buffer size property");
+    const t = savedTrace("Trace_Diagrams");
+    expect(t.variables).toEqual([
+      { name: "GVL_IO.rLevel", color: 0xff1f77b4, type: "LINES", enabled: true },
+      { name: "PLC_PRG.nCount", color: 0xffff7f0e, type: "STEPS", enabled: true },
+    ]);
+    expect(t.diagrams.map((d: { name: string; variables: string[] }) => [d.name, d.variables])).toEqual([
+      ["Level", ["GVL_IO.rLevel"]],
+      ["Count", ["PLC_PRG.nCount"]],
+    ]);
+    expect(t.diagrams[0].axis).toMatchObject({ mode: "Fixed", min_val: 0, max_val: 1000, tickmark_fixed_spacing: true, tickmark_fixed_distance: 100, description: "mm", draw_description: true });
+    expect(t.diagrams[1].axis.mode).toBe("Auto");
+  });
+
+  it("edits a trace in place, keeping the object and its task", async () => {
+    const before = savedTrace("Trace_Diagrams");
+    const r = await call("trace_setup", {
+      name: "Trace_Diagrams",
+      inPlace: true,
+      diagrams: [{ name: "Only", fixed: { min: -1, max: 1 }, variables: [{ name: "PLC_PRG.nCount", type: "STEPS" }] }],
+    });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("Trace Trace_Diagrams (edited in place) records 1 variable(s) in task MainTask.");
+    expect(r.text).toContain("Kept: every_n_cycles = 1, trigger_enabled = false, record_condition = (none); the buffer size is unchanged.");
+    const t = savedTrace("Trace_Diagrams");
+    expect(t.guid).toBe(before.guid);
+    expect(t.variables.map((v: { name: string }) => v.name)).toEqual(["PLC_PRG.nCount"]);
+    expect(t.diagrams.map((d: { name: string }) => d.name)).toEqual(["Only"]);
+    expect(t.diagrams[0].axis).toMatchObject({ mode: "Fixed", min_val: -1, max_val: 1, tickmark_fixed_spacing: false });
+
+    // Plain variables in place: one diagram holds them all (the old diagrams are gone).
+    await call("trace_setup", { name: "Trace_Diagrams", inPlace: true, variables: ["GVL_IO.rLevel", "PLC_PRG.nCount"] });
+    const p = savedTrace("Trace_Diagrams");
+    expect(p.guid).toBe(before.guid);
+    expect(p.diagrams).toEqual([expect.objectContaining({ name: "Diagram", variables: ["GVL_IO.rLevel", "PLC_PRG.nCount"] })]);
+
+    // No trace of that name yet: inPlace creates it.
+    const n = await call("trace_setup", { name: "Trace_New", inPlace: true, variables: ["PLC_PRG.nCount"] });
+    expect(n.text).toContain("Trace Trace_New records 1 variable(s) in task MainTask.");
+    expect(n.text).not.toContain("edited in place");
+    // A name that isn't a trace is refused, not overwritten.
+    expect((await call("trace_setup", { name: "PLC_PRG", inPlace: true, variables: ["PLC_PRG.nCount"] })).text).toContain("PLC_PRG is not a trace object");
+  });
+
+  it("checks trace_setup arguments", async () => {
+    expect((await call("trace_setup", { name: "T" })).text).toContain("Give variables or diagrams");
+    const badAxis = await call("trace_setup", { diagrams: [{ name: "D", fixed: { min: 5, max: 1 }, variables: [{ name: "a" }] }] });
+    expect(badAxis.isError).toBe(true);
+    expect(badAxis.text).toContain("fixed.max must be above fixed.min");
+    expect((await call("trace_setup", { diagrams: [{ name: "D", variables: [{ name: "a", color: "blue" }] }] })).isError).toBe(true);
+    const many = Array.from({ length: 30 }, (_, i) => `PLC_PRG.v${i}`);
+    expect((await call("trace_setup", { variables: many, name: "Trace_Many" })).text).toContain("records 30 variable(s)");
   });
 
   it("shows the tree with kinds and marks non-ST objects", async () => {
