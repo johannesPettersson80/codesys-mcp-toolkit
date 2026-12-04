@@ -1,6 +1,6 @@
 /** Trace data from CODESYS: parsing, the summary the model reads, and the chart. */
 import { describe, expect, it } from "vitest";
-import { chartPage, parseTrace, summarize, table } from "../src/codesys/trace.js";
+import { argb, chartPage, parseTrace, summarize, table, traceSetupArgs, traceSetupText } from "../src/codesys/trace.js";
 import { lineMap } from "../src/codesys/debug.js";
 
 const SAVED = [
@@ -93,5 +93,68 @@ describe("dataSize", () => {
     expect(dataSize("LREAL#1")).toBe(8);
     expect(dataSize("T#1s")).toBe(4);
     expect(dataSize("'text'")).toBeUndefined();
+  });
+});
+
+describe("trace_setup arguments", () => {
+  it("turns #RRGGBB into an opaque ARGB number and keeps numbers", () => {
+    expect(argb("#1F77B4")).toBe(0xff1f77b4);
+    expect(argb("#801F77B4")).toBe(0x801f77b4);
+    expect(argb(0xffff7f0e)).toBe(0xffff7f0e);
+  });
+
+  it("sends plain variables as before", () => {
+    expect(traceSetupArgs({ variables: ["PLC_PRG.a"], name: "T", everyNCycles: 2 }, true)).toEqual({
+      name: "T",
+      task: undefined,
+      every_n_cycles: 2,
+      buffer_size: undefined,
+      save: true,
+      variables: ["PLC_PRG.a"],
+    });
+  });
+
+  it("sends diagrams in the watcher's shape", () => {
+    const a = traceSetupArgs(
+      {
+        name: "T",
+        bufferSize: 5000,
+        variables: ["ignored"],
+        diagrams: [{ name: "Speed", axisLabel: "mm/s", fixed: { min: -100, max: 100, tick: 20 }, variables: [{ name: "PLC_PRG.rSpeed", color: "#1F77B4", type: "STEPS" }, { name: "PLC_PRG.rSet" }] }],
+      },
+      false,
+    );
+    expect(a.variables).toBeUndefined();
+    expect(a.buffer_size).toBe(5000);
+    expect(a.diagrams).toEqual([
+      {
+        name: "Speed",
+        axis_label: "mm/s",
+        fixed: { min: -100, max: 100, tick: 20 },
+        variables: [
+          { name: "PLC_PRG.rSpeed", color: 0xff1f77b4, type: "STEPS" },
+          { name: "PLC_PRG.rSet", color: undefined, type: undefined },
+        ],
+      },
+    ]);
+  });
+
+  it("reports diagrams and whether the buffer size was set", () => {
+    const t = traceSetupText({
+      name: "T",
+      task: "MainTask",
+      variables: ["a", "b"],
+      diagrams: [{ name: "D1", fixed: true, variables: ["a"] }, { name: "D2", fixed: false, variables: ["b"] }],
+    });
+    expect(t).toContain("Trace T records 2 variable(s) in task MainTask.");
+    expect(t).toContain("Diagram D1 (fixed y axis): a");
+    expect(t).toContain("Diagram D2 (automatic y axis): b");
+    expect(t).not.toContain("Buffer size");
+    expect(traceSetupText({ name: "T", task: "M", variables: ["a"], buffer: { set: true, value: 5000 } })).toContain("Buffer size set to 5000 samples.");
+    const e = traceSetupText({ name: "T", task: "M", variables: ["a"], edited: true, kept: { buffer_size: 100, record_condition: "PLC_PRG.xRec", task_name: "M", trigger_enabled: true } });
+    expect(e).toContain("Trace T (edited in place) records 1 variable(s)");
+    expect(e).toContain("Kept: trigger_enabled = true, record_condition = PLC_PRG.xRec, buffer_size = 100.");
+    expect(traceSetupArgs({ variables: ["a"], name: "T", inPlace: true }, true).in_place).toBe(true);
+    expect("in_place" in traceSetupArgs({ variables: ["a"], name: "T" }, true)).toBe(false);
   });
 });

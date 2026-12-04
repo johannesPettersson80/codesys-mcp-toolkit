@@ -482,6 +482,7 @@ class _Watchdog(object):
 class FakeTask(FakeObject):
     def __init__(self, name, parent, pous):
         FakeObject.__init__(self, name, G_TASK, parent)
+        self.is_task = True
         self.interval = "t#20ms"
         self.interval_unit = "ms"
         self.priority = "1"
@@ -561,6 +562,8 @@ def _dump(proj):
             d["libs"] = o._libs
         if isinstance(o, FakeTask):
             d["pous"] = o.pous.names()
+        if isinstance(o, FakeTrace):
+            d["trace"] = o.dump()
         return d
     return {"fake": True, "roots": [rec(r) for r in proj._roots]}
 
@@ -583,6 +586,106 @@ def _load(proj, data):
             rec(c, o)
     for r in data["roots"]:
         rec(r, None)
+
+
+G_TRACE = "fake-trace-object"
+
+
+class _TraceVar(object):
+    def __init__(self):
+        self.variable_name = ""
+        self.graph_color = 0
+        self.graph_type = "LINES"
+        self.enabled = False
+
+
+class _TraceAxis(object):
+    def __init__(self):
+        self.mode = "Auto"
+        self.min_val = 0.0
+        self.max_val = 0.0
+        self.tickmark_fixed_spacing = False
+        self.tickmark_fixed_distance = 0.0
+        self.tickmark_fixed_subdivisions = 0
+        self.draw_grid = False
+        self.description = ""
+        self.draw_description = False
+
+
+class _TraceDiagram(object):
+    def __init__(self):
+        self.name = "Diagram"
+        self.y_axis = _TraceAxis()
+        self.variables = []
+
+    def add_diagram_variable(self, tv, add):
+        self.variables.append(tv)
+
+
+class _TraceList(list):
+    def __init__(self, make, owner=None):
+        list.__init__(self)
+        self._make = make
+        self._owner = owner
+
+    def _check(self, what):
+        if self._owner is not None and self._owner.legacy:
+            raise ValueError("It's not possible to %s diagrams in legacy mode" % what)
+
+    def add(self):
+        self._check("add")
+        x = self._make()
+        self.append(x)
+        return x
+
+    def clear(self):
+        self._check("clear")
+        del self[:]
+
+
+class FakeTrace(FakeObject):
+    """The trace script driver's object as in 3.5.21: variable list and diagrams, no buffer
+    size property. A new trace has no diagrams and is in legacy mode, where diagrams can't
+    be added or cleared until its record is switched (fake_record_edit)."""
+    def __init__(self, name, parent, task):
+        FakeObject.__init__(self, name, G_TRACE, parent)
+        self.is_trace_object = True
+        self.task_name = task
+        self.every_n_cycles = 1
+        self.trigger_enabled = False
+        self.record_condition = ""
+        self.legacy = True
+        self.buffer_entries = 100
+        self.variable_list = _TraceList(_TraceVar)
+        self.diagrams = _TraceList(_TraceDiagram, self)
+
+    def fake_record_edit(self, diagrams, buffer_size):
+        """What the watcher does on the real trace record (AssureDiagramConfiguration, uiBufferEntries)."""
+        _mark_dirty()
+        if diagrams:
+            self.legacy = False
+        if buffer_size:
+            self.buffer_entries = int(buffer_size)
+            return int(buffer_size)
+        return None
+
+    def dump(self):
+        def var(v):
+            return {"name": v.variable_name, "color": v.graph_color, "type": v.graph_type, "enabled": v.enabled}
+        return {"task": self.task_name, "every_n_cycles": self.every_n_cycles, "guid": self.guid,
+                "legacy": self.legacy, "buffer_entries": self.buffer_entries,
+                "trigger_enabled": self.trigger_enabled, "record_condition": self.record_condition,
+                "variables": [var(v) for v in self.variable_list],
+                "diagrams": [{"name": d.name, "axis": dict(d.y_axis.__dict__), "variables": [v.variable_name for v in d.variables]} for d in self.diagrams]}
+
+
+class _TraceDriver(object):
+    def create(self, app, name, task):
+        _mark_dirty()
+        return FakeTrace(name, app, task)
+
+
+trace = _TraceDriver()
 
 
 class _Projects(object):
