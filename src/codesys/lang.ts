@@ -484,8 +484,10 @@ interface RenamePlan {
   ioPairs: { from: string; to: string }[];
   ioUnresolved: string[];
   eventRefs: number;
-  /** Uses without a line (visualization elements): object -> element ids. */
+  /** Uses in visualization elements: object -> element ids. */
   noLine: Map<string, string[]>;
+  /** Other uses without a line (an LD or FBD network, a CFC box): object -> CODESYS's locations. */
+  graphical: Map<string, string[]>;
   skipped: string[];
 }
 /** What the renames of one call share: the project tree and the texts read so far (as they were). */
@@ -799,15 +801,19 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
   const edits: Edits = new Map();
   const skipped: string[] = [];
   const noLine = new Map<string, string[]>();
+  const graphical = new Map<string, string[]>();
   for (const x of refs) {
     const loc = parseLocation(x.location, x.visual);
     if (!loc) {
-      const obj = x.pou.replace(/\.Update$/i, "");
+      // A visualization element, by the watcher's flag; an older watcher sends none: 'Visu_X.Update', 'Element ID 8'.
+      const visual = x.visual ?? (/\.Update$/i.test(x.pou) || /^Element ID\b/i.test(x.location));
+      const obj = visual ? x.pou.replace(/\.Update$/i, "") : x.pou;
       // The element id: the number that ends 'Element ID 8' in any UI language, else the whole location.
-      const at = (/(\d+)\s*$/.exec(x.location)?.[1] ?? x.location).trim();
-      const seen = noLine.get(obj) ?? [];
+      const at = (visual ? (/(\d+)\s*$/.exec(x.location)?.[1] ?? x.location) : x.location).trim();
+      const into = visual ? noLine : graphical;
+      const seen = into.get(obj) ?? [];
       if (at && !seen.includes(at)) seen.push(at);
-      noLine.set(obj, seen);
+      into.set(obj, seen);
       continue;
     }
     const path = pathOf(x);
@@ -890,6 +896,7 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
     ioUnresolved,
     eventRefs,
     noLine,
+    graphical,
     skipped,
   };
 }
@@ -1035,6 +1042,7 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
       if (generated(obj)) rebuild.add(obj);
       else skippedOf[i]!.push(`${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`);
     }
+    for (const [obj, locs] of p.graphical) skippedOf[i]!.push(`${obj} (${locs.length ? locs.join("; ") : "no location"})`);
   });
   if (rebuild.size) hmi = `${hmi ? `${hmi} ` : ""}Run hmi_export_codesys: ${[...rebuild].join(", ")} still bind${rebuild.size === 1 ? "s" : ""} the old name, and the build fails until the HMI is rebuilt.`;
 

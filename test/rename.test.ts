@@ -775,4 +775,17 @@ describe("cross-references in CODESYS's UI language", () => {
     expect(v.objects.GVL_Hmi!.declaration).toContain("nSelectedRow : UINT;");
     expect(rv.text).toMatch(/Not changed \(do these by hand\): VISU_Param \(visualization element 31\)\./);
   });
+
+  it("lists a use in an LD network by its location, not as a visualization element", async () => {
+    const ld = (location: string, visual?: boolean): Ref => ({ access: "Read", flag: "Read", ...(visual === undefined ? {} : { visual }), pou: "LD_Batch", location, text: "GVL_B.bD (Read)" });
+    for (const visual of [false, undefined]) {
+      const s = stub(
+        { GVL_B: { kind: "gvl", declaration: "VAR_GLOBAL\n    bD : BOOL;\nEND_VAR" }, LD_Batch: { kind: "pou", declaration: "PROGRAM LD_Batch" } },
+        { "variable:bd": [{ access: "Declaration", flag: "Declarative", pou: "GVL_B", location: "Line 2", text: "" }, ld("Network 1 / Contact 'GVL_B.bD' (Impl)", visual)] },
+      );
+      const r = await rename(s, { kind: "variable", owner: "GVL_B", name: "bD", newName: "xD" });
+      expect(r.text).toMatch(/Not changed \(do these by hand\): LD_Batch \(Network 1 \/ Contact 'GVL_B\.bD' \(Impl\)\)\./);
+      expect(r.text).not.toMatch(/visualization element/);
+    }
+  });
 });
