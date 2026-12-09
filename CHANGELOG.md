@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.16.1] - 2026-12-09
+
 ### Fixed
 
 - `rename_symbol` with CODESYS in a language other than English: CODESYS translates the
