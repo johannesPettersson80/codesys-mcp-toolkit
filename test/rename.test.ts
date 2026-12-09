@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer } from "../src/server.js";
 import type { AppContext } from "../src/tools.js";
-import { composeIoPairs, declaredType, isReservedName, ObjectIndex, renameHmiPaths, useContext } from "../src/codesys/lang.js";
+import { composeIoPairs, declaredType, isDeclarationRef, isReservedName, ObjectIndex, parseLocation, renameHmiPaths, useContext } from "../src/codesys/lang.js";
 import { tempDir, viaCodesys } from "./helpers.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,6 +21,8 @@ interface Obj {
 }
 interface Ref {
   access: string;
+  flag?: string;
+  visual?: boolean;
   pou: string;
   location: string;
   text: string;
@@ -700,5 +702,77 @@ describe("rename_symbol in a batch (#23)", () => {
       { from: "App.PRG_A.fbA", to: "App.PRG_Main.fbB" },
       { from: "App.PRG_A", to: "App.PRG_Main" },
     ]);
+  });
+});
+
+describe("cross-references in CODESYS's UI language", () => {
+  // As CODESYS V3.5 SP21 gives them with its UI in Spanish (probed with a real project):
+  // AccessText and Location are translated, the access flag and the (Decl)/(Impl) part are not.
+  const es = (pou: string, location: string, access: string, flag: string, text = "", visual = false): Ref => ({ access, flag, visual, pou, location, text });
+
+  it("reads a location in any language, and never takes a visualization element for a line", () => {
+    expect(parseLocation("Line 3, Column 22 (Impl)")).toEqual({ line: 3, col: 22, part: "implementation" });
+    expect(parseLocation("Line 2")).toEqual({ line: 2, part: "declaration" });
+    expect(parseLocation("Línea 6, columna 5 (Impl)", false)).toEqual({ line: 6, col: 5, part: "implementation" });
+    expect(parseLocation("Línea 23 (Decl)", false)).toEqual({ line: 23, part: "declaration" });
+    expect(parseLocation("Línea 2", false)).toEqual({ line: 2, part: "declaration" });
+    expect(parseLocation("Zeile 12, Spalte 3 (Impl)", false)).toEqual({ line: 12, col: 3, part: "implementation" });
+    expect(parseLocation("ID de elemento 27", true)).toBeUndefined();
+    expect(parseLocation("Entrada de ID de elemento 7", true)).toBeUndefined();
+    // An older watcher sends no `visual`: a location without (Decl)/(Impl) is a line only in English.
+    expect(parseLocation("Element ID 8")).toBeUndefined();
+    expect(parseLocation("ID de elemento 27")).toBeUndefined();
+    expect(parseLocation("Línea 6, columna 5 (Impl)")).toEqual({ line: 6, col: 5, part: "implementation" });
+    expect(parseLocation("")).toBeUndefined();
+  });
+
+  it("tells a declaration by the access flag, and by the English text without one", () => {
+    expect(isDeclarationRef({ access: "Declaración", flag: "Declarative" })).toBe(true);
+    expect(isDeclarationRef({ access: "Escribir", flag: "Write" })).toBe(false);
+    expect(isDeclarationRef({ access: "Declaration" })).toBe(true);
+    expect(isDeclarationRef({ access: "Declaración" })).toBe(false);
+  });
+
+  it("renames a variable with the references in Spanish", async () => {
+    const s = stub(
+      {
+        "STD/PRG_Parameters": { kind: "pou", declaration: "PROGRAM PRG_Parameters\nVAR\n    registrationOk : BOOL;\nEND_VAR", implementation: "registrationOk := TRUE;" },
+      },
+      { "variable:registrationok": [es("PRG_Parameters", "Línea 3 (Decl)", "Declaración", "Declarative"), es("PRG_Parameters", "Línea 1, columna 1 (Impl)", "Escribir", "Write")] },
+    );
+    const r = await rename(s, { kind: "variable", owner: "PRG_Parameters", name: "registrationOk", newName: "xRegistrationOk" });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects["STD/PRG_Parameters"]!.declaration).toContain("xRegistrationOk : BOOL;");
+    expect(s.objects["STD/PRG_Parameters"]!.implementation).toBe("xRegistrationOk := TRUE;");
+  });
+
+  it("renames a function and its calls with the references in Spanish, and lists a visualization element by its id", async () => {
+    const s = stub(
+      {
+        "POUs/FUN_FormatReal": { kind: "pou", declaration: "FUNCTION FUN_FormatReal : STRING\nVAR_INPUT\n    v : LREAL;\nEND_VAR", implementation: "FUN_FormatReal := LREAL_TO_STRING(v);" },
+        "POUs/FB_Reg": { kind: "pou", declaration: "FUNCTION_BLOCK FB_Reg\nVAR\n    s : STRING;\nEND_VAR", implementation: "s := FUN_FormatReal(1.5);" },
+      },
+      {
+        "pou:fun_formatreal": [
+          es("FUN_FormatReal", "Línea 1 (Decl)", "Declaración", "Declarative", "FUN_FormatReal (Declaración)"),
+          es("FUN_FormatReal", "Línea 1, columna 1 (Impl)", "Escribir", "Write", "FUN_FormatReal (Escribir)"),
+          es("FB_Reg", "Línea 1, columna 6 (Impl)", "Llamada", "Call", "FUN_FormatReal (Llamada )"),
+        ],
+      },
+    );
+    const r = await rename(s, { kind: "pou", owner: "FUN_FormatReal", newName: "FUN_FormatLReal" });
+    expect(r.isError, r.text).toBe(false);
+    expect(s.objects["POUs/FB_Reg"]!.implementation).toBe("s := FUN_FormatLReal(1.5);");
+    expect(s.objects["POUs/FUN_FormatReal"]!.implementation).toBe("FUN_FormatLReal := LREAL_TO_STRING(v);");
+    expect(r.text).not.toMatch(/visualization element/);
+
+    const v = stub(
+      { GVL_Hmi: { kind: "gvl", declaration: "VAR_GLOBAL\n    SelectedRow : UINT;\nEND_VAR" } },
+      { "variable:selectedrow": [es("GVL_Hmi", "Línea 2", "Declaración", "Declarative"), es("VISU_Param.Update", "Entrada de ID de elemento 31", "Escribir", "Write", "GVL_Hmi.SelectedRow (Escribir)", true)] },
+    );
+    const rv = await rename(v, { kind: "variable", owner: "GVL_Hmi", name: "SelectedRow", newName: "nSelectedRow" });
+    expect(rv.isError).toBe(true);
+    expect(v.objects.GVL_Hmi!.declaration).toContain("nSelectedRow : UINT;");
+    expect(rv.text).toMatch(/Not changed \(do these by hand\): VISU_Param \(visualization element 31\)\./);
   });
 });

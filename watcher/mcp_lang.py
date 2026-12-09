@@ -176,8 +176,16 @@ def op_lang_xref(args):
             pos = int(pos)
         except Exception:
             pos = 0
+        # AccessText and Location come in CODESYS's UI language ('Declaration' / 'Declaracion',
+        # 'Line 3, Column 5' / 'Linea 3, columna 5'). The access flag (Declarative, Read,
+        # Write, Call...) and the object's type don't, so the server reads those instead.
+        acc = _get(nd, "AccessInfo")
+        mo = _get(nd, "MetaObject")
+        ot = _get(mo, "ObjectType") if mo is not None else None
         refs.append({
             "access": to_text(_get(nd, "AccessText") or ""),
+            "flag": to_text(_get(acc, "Access") or "") if acc is not None else "",
+            "visual": bool(ot is not None and "VisualObject" in to_text(ot)),
             "pou": to_text(_get(nd, "POUName") or ""),
             "location": to_text(_get(nd, "Location") or ""),
             "text": _clean(_get(nd, "Text")),

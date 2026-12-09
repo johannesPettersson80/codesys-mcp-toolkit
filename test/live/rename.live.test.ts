@@ -83,7 +83,9 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     expect(eth).toBeTruthy();
     await ok("add_device", { parent: `/PLCWinNT/${eth}`, name: "MB_Server", type: Number(m![1]), id: m![2], version: m![3] });
     const params = await ok("device_parameters", { device: `/PLCWinNT/${eth}/MB_Server`, channels: true, depth: 1 });
-    const key = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[0\]/m.exec(params)?.[1];
+    // The first holding register: an input channel [0]. CODESYS names it in its UI language
+    // ('Holding Registers[0]', 'Registros Holding[0]'), so only the index and kind are matched.
+    const key = /^\s+(c\d+\/\d+\/\S+)\s+.*\[0\] \[input channel\]/m.exec(params)?.[1];
     expect(key, params).toBeTruthy();
     await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key, variable: "Application.GVL_IO.wReg0" }] });
     await ok("configure_task", { name: "MainTask", add_calls: [] });
@@ -100,7 +102,7 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     await ok("create_object", { kind: "program", name: "PRG_Ev", declaration: "PROGRAM PRG_Ev\nVAR\n    fbC : FB_C;\n    n : INT;\nEND_VAR", implementation: "fbC();\nn := n + 1;\nGVL_IO.aMeas[1].wConf := GVL_IO.aMeas[0].wConf;" });
     await ok("configure_task", { name: "EventTask", create: true, kind: "event", event: "GVL_X.xTrigger", priority: 5, add_calls: ["PRG_Ev"] });
     const p2 = await ok("device_parameters", { device: `/PLCWinNT/${eth}/MB_Server`, channels: true, depth: 1 });
-    const key1 = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[1\]/m.exec(p2)?.[1];
+    const key1 = /^\s+(c\d+\/\d+\/\S+)\s+.*\[1\] \[input channel\]/m.exec(p2)?.[1];
     expect(key1, p2).toBeTruthy();
     await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key1, variable: "Application.GVL_IO.aMeas[0].wConf" }] });
     // Issue #16 follow-up (1-5, 9): names that other things in scope have too. TON's PT stands in
@@ -354,7 +356,7 @@ describe("live CODESYS: rename_symbol in folders, with shared names and I/O mapp
     await ok("configure_task", { name: "MainTask", add_calls: ["PRG_Io2"] });
     const eth = /^\s*(\S*Ethernet\S*)/m.exec(await ok("get_devices", { io: false }))?.[1];
     const params = await ok("device_parameters", { device: `/PLCWinNT/${eth}/MB_Server`, channels: true, depth: 1 });
-    const key = /^\s+(c\d+\/\d+\/\S+)\s+\S+ Registers\[2\]/m.exec(params)?.[1];
+    const key = /^\s+(c\d+\/\d+\/\S+)\s+.*\[2\] \[input channel\]/m.exec(params)?.[1];
     expect(key, params).toBeTruthy();
     await ok("configure_device", { device: `/PLCWinNT/${eth}/MB_Server`, mappings: [{ channel: key, variable: "Application.PRG_Io2.fbIo.stRec.wA" }] });
     await builds();
