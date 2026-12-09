@@ -84,19 +84,36 @@ export function registerLangActions(reg: RegisterAction, ctx: AppContext, run: (
 }
 
 interface Ref {
+  /** CODESYS's access text, in its UI language ('Declaration', 'Declaración', 'Deklaration'...). */
   access: string;
+  /** The access flag, the same in every language: 'Declarative', 'Read', 'Write', 'Call'... (newer watchers). */
+  flag?: string;
+  /** The reference is in a visualization (its location is an element id, not a line); newer watchers. */
+  visual?: boolean;
   pou: string;
   location: string;
   text: string;
 }
 
+/** The reference is a declaration: from the access flag when the watcher sends it, else from the English text. */
+export function isDeclarationRef(x: { access: string; flag?: string }): boolean {
+  return x.flag ? /^declarative$/i.test(x.flag) : /^declaration$/i.test(x.access);
+}
+
 /**
  * "Line 3, Column 22 (Impl)" -> where the reference is. A GVL's declaration comes as just
  * "Line 2" (CODESYS SP21): no part means the declaration, a GVL has nothing else.
+ * CODESYS translates the words with its UI language ('Línea 3, columna 22 (Impl)',
+ * 'Zeile 3, Spalte 22 (Impl)'), so only the numbers and the (Decl)/(Impl) part are read.
+ * A visualization element's location ('Element ID 8', 'ID de elemento 8') has no line:
+ * `visual` says so when the watcher knows; without it, a location with no (Decl)/(Impl)
+ * part is taken as a line only when it is the English 'Line n'.
  */
-export function parseLocation(loc: string): { line: number; col?: number; part: "declaration" | "implementation" } | undefined {
-  const m = /Line\s+(\d+)(?:,\s*Column\s+(\d+))?(?:\s*\((Decl|Impl)\))?/i.exec(loc);
+export function parseLocation(loc: string, visual?: boolean): { line: number; col?: number; part: "declaration" | "implementation" } | undefined {
+  if (visual) return undefined;
+  const m = /^\s*(?:[^\d\s,()]+\s+)+(\d+)(?:\s*,\s*(?:[^\d\s,()]+\s+)+(\d+))?(?:\s*\((Decl|Impl)\))?\s*$/iu.exec(loc);
   if (!m) return undefined;
+  if (!m[3] && visual === undefined && !/^\s*Line\s/i.test(loc)) return undefined;
   return { line: Number(m[1]), ...(m[2] ? { col: Number(m[2]) } : {}), part: m[3] && /^impl/i.test(m[3]) ? "implementation" : "declaration" };
 }
 
@@ -467,8 +484,10 @@ interface RenamePlan {
   ioPairs: { from: string; to: string }[];
   ioUnresolved: string[];
   eventRefs: number;
-  /** Uses without a line (visualization elements): object -> element ids. */
+  /** Uses in visualization elements: object -> element ids. */
   noLine: Map<string, string[]>;
+  /** Other uses without a line (an LD or FBD network, a CFC box): object -> CODESYS's locations. */
+  graphical: Map<string, string[]>;
   skipped: string[];
 }
 /** What the renames of one call share: the project tree and the texts read so far (as they were). */
@@ -588,7 +607,7 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
     return n ? index.key(n) : x.pou.toLowerCase();
   };
 
-  const declKeys = [...new Set(refs.filter((x) => /^declaration$/i.test(x.access)).map(keyOfRef))];
+  const declKeys = [...new Set(refs.filter(isDeclarationRef).map(keyOfRef))];
   if (kind === "variable") {
     if (!declKeys.includes(ownerKey)) throw new Error(`${oldName} is not declared in ${owner}${declKeys.length ? ` (it is in ${declKeys.join(", ")})` : ""}.`);
   } else {
@@ -720,7 +739,7 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
     const kept: Ref[] = [];
     for (const x of refs) {
       const key = keyOfRef(x);
-      const loc = parseLocation(x.location);
+      const loc = parseLocation(x.location, x.visual);
       const o = objectByKey(key);
       const text = loc && o ? (loc.part === "declaration" ? o.declaration : o.implementation) : undefined;
       if (!loc) {
@@ -743,7 +762,7 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
       }
       const use = useContext(text, loc.line, loc.col, oldName);
       // Another object's declaration of the name (a variable, struct member, enum value 'MCS := 1') is its own.
-      if (/^declaration$/i.test(x.access) && key !== ownerKey && !use?.chain) continue;
+      if (isDeclarationRef(x) && key !== ownerKey && !use?.chain) continue;
       const yes = !use ? undefined : use.how === "plain" ? await plainIsOwners(key) : use.chain ? await resolve(use.chain, key).then((t) => (t === null ? false : t === undefined ? undefined : ownerOrDerived(t))) : undefined;
       if (yes === undefined) unclear.push(`${x.pou} ${x.location}: ${x.text}`.replace(/:\s*$/, ""));
       else if (yes) kept.push(x);
@@ -759,8 +778,8 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
   // cross-references leave these out, so the declarations in its scope are searched.
   const bounds = new Map<string, Spot[]>();
   if (kind === "variable") {
-    const declRef = refs.find((x) => /^declaration$/i.test(x.access) && keyOfRef(x) === ownerKey);
-    const dl = declRef ? parseLocation(declRef.location) : undefined;
+    const declRef = refs.find((x) => isDeclarationRef(x) && keyOfRef(x) === ownerKey);
+    const dl = declRef ? parseLocation(declRef.location, declRef.visual) : undefined;
     const ownerText = textOf.get(ownerNode.path.toLowerCase())?.declaration;
     if (dl && ownerText && isConstantAt(ownerText, dl.line)) {
       const isGvl = ownerNode.kind === "gvl";
@@ -782,14 +801,19 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
   const edits: Edits = new Map();
   const skipped: string[] = [];
   const noLine = new Map<string, string[]>();
+  const graphical = new Map<string, string[]>();
   for (const x of refs) {
-    const loc = parseLocation(x.location);
+    const loc = parseLocation(x.location, x.visual);
     if (!loc) {
-      const obj = x.pou.replace(/\.Update$/i, "");
-      const at = x.location.replace(/^Element ID\s*/i, "").trim();
-      const seen = noLine.get(obj) ?? [];
+      // A visualization element, by the watcher's flag; an older watcher sends none: 'Visu_X.Update', 'Element ID 8'.
+      const visual = x.visual ?? (/\.Update$/i.test(x.pou) || /^Element ID\b/i.test(x.location));
+      const obj = visual ? x.pou.replace(/\.Update$/i, "") : x.pou;
+      // The element id: the number that ends 'Element ID 8' in any UI language, else the whole location.
+      const at = (visual ? (/(\d+)\s*$/.exec(x.location)?.[1] ?? x.location) : x.location).trim();
+      const into = visual ? noLine : graphical;
+      const seen = into.get(obj) ?? [];
       if (at && !seen.includes(at)) seen.push(at);
-      noLine.set(obj, seen);
+      into.set(obj, seen);
       continue;
     }
     const path = pathOf(x);
@@ -872,6 +896,7 @@ async function planRename(sh: RenameShared, spec: RenameSpec, build: boolean): P
     ioUnresolved,
     eventRefs,
     noLine,
+    graphical,
     skipped,
   };
 }
@@ -1017,6 +1042,7 @@ async function applyRenames(ctx: AppContext, sh: RenameShared, plans: RenamePlan
       if (generated(obj)) rebuild.add(obj);
       else skippedOf[i]!.push(`${obj} (${ids.length ? `visualization element${ids.length === 1 ? "" : "s"} ${ids.join(", ")}` : "no location"})`);
     }
+    for (const [obj, locs] of p.graphical) skippedOf[i]!.push(`${obj} (${locs.length ? locs.join("; ") : "no location"})`);
   });
   if (rebuild.size) hmi = `${hmi ? `${hmi} ` : ""}Run hmi_export_codesys: ${[...rebuild].join(", ")} still bind${rebuild.size === 1 ? "s" : ""} the old name, and the build fails until the HMI is rebuilt.`;
 

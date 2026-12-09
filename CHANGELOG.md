@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `rename_symbol` with CODESYS in a language other than English: CODESYS translates the
+  cross-references' access and location ('Declaración', 'Línea 6, columna 5 (Impl)'), so a
+  variable was reported as not declared, and a POU rename changed only its declaration and
+  listed its calls as visualization elements. The watcher now also sends the access flag
+  (`Declarative`, `Read`, `Write`, `Call`) and whether the use is in a visualization, which
+  CODESYS doesn't translate, and a location is read by its numbers and its `(Decl)`/`(Impl)`
+  part only. Checked in CODESYS V3.5 SP21 with its UI in Spanish
+  ([#27](https://github.com/johannesPettersson80/codesys-mcp-toolkit/pull/27) by @Danymarsan1).
+- `rename_symbol` listed a use it can't change in an LD or FBD network as a "visualization
+  element" ("LD_Batch (visualization element Network 1 / Contact ...)"). It is now listed by its
+  location, and only visualizations are called visualization elements.
+
 ## [2.16.0] - 2026-12-04
 
 ### Added
