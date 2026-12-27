@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- CODESYS could fail to start from a path with spaces, such as `C:\Program Files (x86)\...`:
+  it showed the profile selection dialog or reported `--profile` as missing, and the start timed
+  out. The path is now quoted on the command line
+  ([#28](https://github.com/johannesPettersson80/codesys-mcp-toolkit/issues/28)).
+
 ## [2.16.1] - 2026-12-09
 
 ### Fixed
