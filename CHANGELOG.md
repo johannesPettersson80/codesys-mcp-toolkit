@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-28
+
+### Changed
+
+- Editing is faster. `write_object` and `create_object` send CODESYS one request instead of up to
+  three, and a `batch` saves its consecutive edits once instead of after each one: before the next
+  step that isn't an edit or a read, and at the end, also when a step fails. If CODESYS stops in the
+  middle of a batch, the edits since the last save are lost, and the batch says so.
+- Single cycles in the simulation wait for the slowest cyclic task instead of a fixed 100 ms, and a
+  read right after a cycle no longer waits for CODESYS to refresh the value.
+
+### Fixed
+
+- `codesys_sim_cycle` and the cycles in `codesys_sim_test` lost cycles when a task's interval was
+  longer than about 100 ms: with a 500 ms task, 8 requested cycles ran only 3.
+- `create_graphical` with a CFC given as `networks` put a network's inputs on top of each other in
+  CODESYS's editor. It now gets the same automatic layout as a CFC given as `elements` and `wires`.
+
 ## [2.16.2] - 2026-12-28
 
 ### Fixed
