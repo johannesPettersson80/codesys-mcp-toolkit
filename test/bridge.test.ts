@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { BridgeError, startupHint, type CodesysBridge } from "../src/bridge/bridge.js";
@@ -132,6 +132,23 @@ describe("CodesysBridge with the real watcher (fake scriptengine)", () => {
     const err = await bridge.call("object.write", { path: "PLC_PRG", implementation: "__CRASH__" }).catch((e) => e);
     expect(err).toMatchObject({ code: "watcher_died" });
     expect((err as BridgeError).message).toMatch(/CODESYS said: licence check failed/);
+  });
+
+  it.runIf(process.platform === "win32")("passes CODESYS its options when its path has spaces", async () => {
+    // Node stands in for CODESYS.exe: it names the first option it gets, since it knows none of
+    // ours. With its own path unquoted, it took a piece of that path for its first argument.
+    const dir = join(tempDir(), "Program Files (x86)");
+    mkdirSync(dir);
+    const command = join(dir, "CODESYS.exe");
+    copyFileSync(process.execPath, command);
+    try {
+      bridge = fakeBridge({ command, args: undefined, profile: "CODESYS V3.5 SP17 Patch 3" });
+      const err = await bridge.start().catch((e) => e);
+      expect(err).toMatchObject({ code: "startup_failed" });
+      expect((err as BridgeError).message).toContain("bad option: --profile=CODESYS V3.5 SP17 Patch 3");
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   });
 
   it("fails startup clearly when the executable is missing", async () => {

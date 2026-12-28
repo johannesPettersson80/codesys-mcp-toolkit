@@ -244,8 +244,11 @@ export class CodesysBridge {
       detached: this.visible,
       // windowsHide also hides a program's first window, so only without UI.
       windowsHide: !this.visible,
-      // CODESYS wants --option="value with spaces"; pass our own quoting through.
+      // CODESYS wants --option="value with spaces"; pass our own quoting through. Node then
+      // doesn't quote the program's path (argv0) either, so quote it here: unquoted, a path
+      // like C:\Program Files\... splits at its spaces and shifts the arguments after it.
       windowsVerbatimArguments: !this.opts.args,
+      ...(this.opts.args ? {} : { argv0: `"${this.opts.command}"` }),
     });
     this.child = child;
     if (this.visible) child.unref(); // the server may exit while the window stays open
