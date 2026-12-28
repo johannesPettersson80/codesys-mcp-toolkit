@@ -15,6 +15,8 @@ interface Status {
   operation?: string;
   forced?: string[];
   cycles?: number;
+  /** The watcher's wait per single cycle, from the slowest task. */
+  cycle_ms?: number;
   saved?: boolean;
 }
 
@@ -22,6 +24,7 @@ export interface CodesysSimState {
   state: string;
   forced: string[];
   cycles: number;
+  cycleMs?: number;
   /** The bridge's restart count when this was recorded: a restart ends the simulation. */
   restarts?: number;
 }
@@ -40,6 +43,9 @@ export function currentCodesysSim(ctx: AppContext): CodesysSimState | undefined 
   const s = ctx.codesysSim;
   return s && s.restarts === ctx.bridge.health().restarts ? s : undefined;
 }
+
+/** Time allowed for this many single cycles: a cycle takes about the slowest task's interval. */
+export const cyclesTimeout = (ctx: AppContext, count: number) => Math.max(60_000, count * Math.max(1_000, 2 * (ctx.codesysSim?.cycleMs ?? 0)));
 
 export function describeSim(s: Status): string {
   if (!s.running) return "CODESYS simulation: not running.";
@@ -68,7 +74,7 @@ export function registerCodesysSim(ctx: AppContext, deps: SimToolDeps): void {
   const status = async (op: string, args: Record<string, unknown> = {}, timeoutMs = 60_000, seen?: (s: Status) => void): Promise<string> => {
     const s = await b.call<Status>(op, args, { timeoutMs });
     seen?.(s);
-    ctx.codesysSim = s.running ? { state: s.state ?? "unknown", forced: s.forced ?? [], cycles: s.cycles ?? 0, restarts: b.health().restarts } : undefined;
+    ctx.codesysSim = s.running ? { state: s.state ?? "unknown", forced: s.forced ?? [], cycles: s.cycles ?? 0, cycleMs: s.cycle_ms, restarts: b.health().restarts } : undefined;
     return describeSim(s);
   };
 
@@ -112,15 +118,15 @@ export function registerCodesysSim(ctx: AppContext, deps: SimToolDeps): void {
   reg(
     "codesys_sim_cycle",
     {
-      description: "Run exactly this many task cycles in CODESYS's own simulation, then stay stopped. Stops the application first if it is running. Each cycle takes about 0.1 s. Timers follow the clock, not the cycle count: to let a TON elapse, wait, then run another cycle.",
+      description: "Run exactly this many task cycles in CODESYS's own simulation, then stay stopped. Stops the application first if it is running. Each cycle takes about the slowest task's interval, at least 0.05 s. Timers follow the clock, not the cycle count: to let a TON elapse, wait, then run another cycle.",
       inputSchema: z.object({ count: z.number().int().min(1).max(1000).optional().describe("Cycles to run (default 1)") }),
     },
-    async ({ count }: { count?: number }) => run(() => status("sim.cycle", { count: count ?? 1 }, Math.max(60_000, (count ?? 1) * 1_000))),
+    async ({ count }: { count?: number }) => run(() => status("sim.cycle", { count: count ?? 1 }, cyclesTimeout(ctx, count ?? 1))),
   );
 
   reg(
     "codesys_sim_read",
-    { description: "Read current values from CODESYS's own simulation. A read takes about 0.4 s, so read everything you need in one call.", inputSchema: z.object({ names }), aliases: NAME_ALIASES },
+    { description: "Read current values from CODESYS's own simulation. The first read of a variable, and a read after a write or force, takes about 0.4 s, others 0.2 s: read everything you need in one call.", inputSchema: z.object({ names }), aliases: NAME_ALIASES },
     async ({ names: list }: { names: string[] }) =>
       run(async () => {
         const r = await b.call<{ values: Record<string, string>; errors: Record<string, string> }>("sim.read", { names: list });

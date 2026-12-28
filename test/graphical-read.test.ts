@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { cfcXml, fbdSchema, fbdXml, ladderSchema, ladderXml, sfcSchema, sfcXml } from "../src/codesys/graphical.js";
+import { cfcChartXml, planCfc, signalWidth } from "../src/codesys/cfc.js";
+import { fbdSchema, fbdXml, ladderSchema, ladderXml, networksToChart, sfcSchema, sfcXml } from "../src/codesys/graphical.js";
 import { describeGraphical, parseXml } from "../src/codesys/graphical-read.js";
 
 const fixture = (n: string) => readFileSync(join(import.meta.dirname, "fixtures", "graphical", `${n}.xml`), "utf8");
@@ -121,7 +122,7 @@ describe("round trips through create_graphical's generator", () => {
       { expr: { fn: "LIMIT", args: ["0", { fn: "ADD", args: ["nIn", "5"] }, "100"] }, to: "nOut" },
       { expr: { fb: "TON", instance: "tonDelay", inputs: { IN: "xOut", PT: "T#300MS" }, output: "Q" }, to: "xLate", assign: { ET: "tEt" } },
     ];
-    const x = cfcXml("CFC_X", "program", fbdSchema.parse({ networks }));
+    const x = cfcChartXml("CFC_X", "program", networksToChart(fbdSchema.parse({ networks })));
     expect(x).toContain('<CallType xmlns="">operator</CallType>');
     expect(x).toContain('<CallType xmlns="">functionblock</CallType>');
     expect(x).toMatch(/<connector localId="\d+" name=""><position x="0" y="0" \/><connectionPointIn><connection refLocalId="\d+" formalParameter="" \/>/);
@@ -134,5 +135,25 @@ describe("round trips through create_graphical's generator", () => {
       return s.wires.map((w) => `${w.from}->${w.to}`).sort();
     };
     expect(wiring(theirs)).toEqual(wiring(ours));
+    // Boxes run before what they feed, each network's outputs after its boxes.
+    const runs = (ours.spec as { elements: { box?: string; output?: string }[] }).elements.filter((e) => e.box ?? e.output).map((e) => e.box ?? e.output);
+    expect(runs).toEqual(["NOT", "AND", "xOut", "ADD", "LIMIT", "nOut", "TON", "xLate", "tEt"]);
+  });
+
+  it("CFC from the FBD-style description: every element has its own place", () => {
+    const { nodes } = planCfc(networksToChart(fbdSchema.parse({
+      networks: [
+        { expr: { fn: "LIMIT", args: ["0", { fn: "ADD", args: ["nIn", "5"] }, "100"] }, to: "nOut" },
+        { expr: { fn: "AND", args: ["xA", { fn: "NOT", args: ["xB"] }] }, to: "xOut" },
+        { expr: { fb: "TON", instance: "tonDelay", inputs: { IN: "xOut", PT: "T#300MS" }, output: "Q" }, to: "xLate", assign: { ET: "tEt" } },
+      ],
+    })));
+    const area = (n: (typeof nodes)[number]) => (n.kind === "box" ? { w: 4, h: (n.fb ? 2 : 1) + Math.max(n.ins.length, n.outs.length, 1) } : { w: signalWidth((n.e.input ?? n.e.output)!), h: 1 });
+    const overlaps: string[] = [];
+    nodes.forEach((p, i) => nodes.slice(i + 1).forEach((q) => {
+      const a = area(p), b = area(q);
+      if (p.x < q.x + b.w && q.x < p.x + a.w && p.y < q.y + b.h && q.y < p.y + a.h) overlaps.push(`${JSON.stringify(p.e)} at ${p.x},${p.y} and ${JSON.stringify(q.e)} at ${q.x},${q.y}`);
+    }));
+    expect(overlaps).toEqual([]);
   });
 });

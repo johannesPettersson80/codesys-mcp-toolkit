@@ -180,6 +180,7 @@ def op_debug_step(args):
     kind = args.get("kind") or "over"
     {"over": bpm.StepOver, "into": bpm.StepInto, "out": bpm.StepOut}[kind](c.app.guid)
     mcp_sim._pause(300)
+    mcp_sim._changed()
     return op_debug_status({})
 
 
@@ -188,6 +189,7 @@ def op_debug_continue(args):
     if to_text(online.application_state).lower() != "run":
         online.start()
         mcp_sim._pause(200)
+    mcp_sim._changed()
     return {"state": to_text(online.application_state)}
 
 

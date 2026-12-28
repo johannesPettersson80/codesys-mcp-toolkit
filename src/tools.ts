@@ -16,7 +16,7 @@ import { compareSources, describeComparison, readSourceDir } from "./codesys/com
 import { screenVariables } from "./hmi/spec.js";
 import { reportProgress } from "./progress.js";
 import { copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { registerActionTool, type Action, type RegisterAction } from "./actions.js";
+import { registerActionTool, type Action, type BatchSaving, type RegisterAction } from "./actions.js";
 import { getUiCapability } from "@modelcontextprotocol/ext-apps/server";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
@@ -266,10 +266,11 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
     if (keep) cache?.setAll(nodes);
     return nodes;
   };
-  /** Re-read one object into the cache after a change (best effort). */
-  const refresh = async (path: string, action: "write" | "create" | "revert") => {
+  /** Bring one object in the cache up to date after a change: from the change's own result, or (best effort) by reading it. */
+  const refresh = async (path: string, action: "write" | "create" | "revert", node?: TreeNode) => {
     if (!cache) return;
-    try {
+    if (node) cache.upsert(node);
+    else try {
       const o = (await b.call<{ objects: (TreeNode & { error?: string })[] }>("objects.read", { paths: [path] })).objects[0];
       if (o && !o.error) cache.upsert(o);
     } catch {
@@ -296,7 +297,40 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
     const taken = await ctx.changes.sessionStart(project, async () => nodes);
     return (taken ? " Checkpoint 'session-start' saved (get_changes shows what changes from here)." : "") + shown;
   };
-  const save = () => ({ save: ctx.autosave });
+  /**
+   * In a batch, consecutive edits are saved once, before the first step that isn't an edit or
+   * at the end: on SP21 saving took 40% of the time of a batch of edits. `unsaved` holds what
+   * is waiting; `restarts` tells whether CODESYS was restarted meanwhile and lost it.
+   */
+  const batchSave = { on: false, unsaved: 0, restarts: 0 };
+  const EDITS = new Set(["write_object", "create_object", "delete_object", "rename_object", "remove_library", "add_library", "pin_library", "configure_task"]);
+  const READS = new Set(["read_objects", "get_project_tree", "search_code", "help"]);
+  const saving: BatchSaving = {
+    async before(name) {
+      if (EDITS.has(name)) batchSave.on = ctx.autosave;
+      else {
+        batchSave.on = false;
+        if (!READS.has(name)) return saving.flush();
+      }
+      return undefined;
+    },
+    async flush() {
+      batchSave.on = false;
+      const n = batchSave.unsaved;
+      batchSave.unsaved = 0;
+      if (!n) return undefined;
+      const lost = !b.visible && !b.attachScript && (b.currentState !== "ready" || b.health().restarts !== batchSave.restarts);
+      const what = `the ${n} change(s) before this in the batch`;
+      if (lost) return { text: `Not saved: CODESYS stopped, so ${what} are lost.`, isError: true };
+      try {
+        await b.call("project.save", {}, { timeoutMs: 300_000 });
+        return { text: "Project saved.", isError: false };
+      } catch (e) {
+        return { text: `Not saved: ${what} are in the open project but saving failed (${(e as Error).message}). Call save_project.`, isError: true };
+      }
+    },
+  };
+  const save = () => ({ save: ctx.autosave && !batchSave.on });
   // In attach mode the project is already open in the user's window: take it over.
   ctx.adoptProject = async () => {
     if (ctx.project || !b.attachScript) return;
@@ -305,7 +339,13 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
     ctx.project = info;
     await sessionStart(info.path);
   };
-  const savedNote = (r: { saved?: boolean }) => (r.saved ? " Project saved." : ctx.autosave ? "" : " (not saved; call save_project)");
+  const savedNote = (r: { saved?: boolean }) => {
+    if (batchSave.on && !r.saved) {
+      if (!batchSave.unsaved++) batchSave.restarts = b.health().restarts;
+      return "";
+    }
+    return r.saved ? " Project saved." : ctx.autosave ? "" : " (not saved; call save_project)";
+  };
   /**
    * A build. A visualization opened in CODESYS's window while the simulation ran makes every
    * later build fail with "Error while processing the visualization: Sending service failed,
@@ -525,14 +565,27 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
     async ({ path, declaration, implementation, skipHeaderCheck }) =>
       run(ctx, async () => {
         if (declaration === undefined && implementation === undefined) throw new Error("Give declaration and/or implementation.");
+        const write = (expected?: Pick<TreeNode, "kind" | "sub" | "name">) =>
+          b.call<{ path: string; kind: string; saved?: boolean; node?: TreeNode }>("object.write", { path, declaration, implementation, ...(expected ? { expected } : {}), ...(cache ? { read_back: true } : {}), ...save() });
+        let r: Awaited<ReturnType<typeof write>> | undefined;
         if (declaration !== undefined && !skipHeaderCheck) {
-          const cur = (await b.call<{ objects: (TreeNode & { error?: string })[] }>("objects.read", { paths: [path] })).objects[0];
-          if (!cur || cur.error) throw new Error(cur?.error ?? `No object ${path}`);
-          const problem = checkDeclaration(cur.kind, cur.sub, cur.name, declaration);
-          if (problem) throw new Error(problem);
+          // An object the cache knows needs no read first: the watcher refuses the write if it is another object by now.
+          const known = cache?.get(path);
+          if (known && !checkDeclaration(known.kind, known.sub, known.name, declaration)) {
+            r = await write({ kind: known.kind, sub: known.sub, name: known.name }).catch((e: unknown) => {
+              if (e instanceof BridgeError && e.code === "object_changed") return undefined;
+              throw e;
+            });
+          }
+          if (!r) {
+            const cur = (await b.call<{ objects: (TreeNode & { error?: string })[] }>("objects.read", { paths: [path] })).objects[0];
+            if (!cur || cur.error) throw new Error(cur?.error ?? `No object ${path}`);
+            const problem = checkDeclaration(cur.kind, cur.sub, cur.name, declaration);
+            if (problem) throw new Error(problem);
+          }
         }
-        const r = await b.call<{ path: string; kind: string; saved?: boolean }>("object.write", { path, declaration, implementation, ...save() });
-        await refresh(r.path, "write");
+        r ??= await write();
+        await refresh(r.path, "write", r.node);
         return `Updated ${r.path} (${[declaration !== undefined && "declaration", implementation !== undefined && "implementation"].filter(Boolean).join(" + ")}).${savedNote(r)}`;
       }),
   );
@@ -560,7 +613,7 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
           const problem = checkDeclaration(n.kind, n.sub, a.name, a.declaration);
           if (problem) throw new Error(problem);
         }
-        const r = await b.call<{ path: string; kind: string; saved?: boolean }>("object.create", {
+        const r = await b.call<{ path: string; kind: string; saved?: boolean; node?: TreeNode }>("object.create", {
           parent: a.parent,
           kind: a.kind,
           name: a.name,
@@ -569,9 +622,10 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
           base_interfaces: a.baseInterfaces,
           declaration: a.declaration,
           implementation: a.implementation,
+          ...(cache ? { read_back: true } : {}),
           ...save(),
         });
-        await refresh(r.path, "create");
+        await refresh(r.path, "create", r.node);
         return `Created ${a.kind} ${r.path}.${savedNote(r)}`;
       }),
   );
@@ -1283,7 +1337,7 @@ export function registerTools(server: McpServer, ctx: AppContext): void {
   registerRecipeAction(reg, ctx, (fn) => run(ctx, fn));
   if (ctx.hmi) registerHmiActions(reg, ctx, ctx.hmi, (fn) => run(ctx, fn));
 
-  registerActionTool(server, actions, { replyAfterMs: ctx.replyAfterMs });
+  registerActionTool(server, actions, { replyAfterMs: ctx.replyAfterMs, saving });
 }
 
 /**

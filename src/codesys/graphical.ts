@@ -8,7 +8,7 @@
 import * as z from "zod/v4";
 import type { ActionResult, RegisterAction } from "../actions.js";
 import type { AppContext } from "../tools.js";
-import { cfcChartSchema, cfcChartXml, planCfc } from "./cfc.js";
+import { cfcChartSchema, cfcChartXml, planCfc, type CfcChart } from "./cfc.js";
 import { esc, OPERATORS, wrap } from "./plcopen.js";
 
 /** A boolean expression for ladder: a variable ("xStart", "NOT xStop") or and/or of others. */
@@ -174,62 +174,35 @@ export function fbdXml(name: string, pouType: "program" | "functionBlock", spec:
 }
 
 /**
- * CFC from the same description as FBD. CODESYS stores CFC as an empty ST body
- * with the elements in addData; every line runs through an unnamed connector
- * that names the source's output (an input variable's output is its own text),
- * and each box carries its call type and execution order (taken from CODESYS's
- * own export; without the connectors its import drops the lines).
+ * A CFC given as FBD-style networks, as elements and wires, so it gets the same layout as
+ * any other chart. Boxes come before what they feed, and each network's outputs after its
+ * boxes: that is the execution order.
  */
-export function cfcXml(name: string, pouType: "program" | "functionBlock", spec: z.infer<typeof fbdSchema>): string {
-  let id = 0;
-  let order = 0;
-  const parts: string[] = [];
-  const callType = (b: string) => `<addData><data name="http://www.3s-software.com/plcopenxml/cfccalltype" handleUnknown="implementation"><CallType xmlns="">${b}</CallType></data></addData>`;
-  /** A connector from a source output; returns the connector's id, which the consumer connects to. */
-  const line = (src: number, param: string) => {
-    const c = ++id;
-    parts.push(`<connector localId="${c}" name=""><position x="0" y="0" /><connectionPointIn><connection refLocalId="${src}" formalParameter="${esc(param)}" /></connectionPointIn></connector>`);
-    return c;
+export function networksToChart(spec: z.infer<typeof fbdSchema>): CfcChart {
+  const elements: CfcChart["elements"] = [];
+  const wires: NonNullable<CfcChart["wires"]> = [];
+  const add = (e: Omit<CfcChart["elements"][number], "id">) => {
+    const id = `e${elements.length + 1}`;
+    elements.push({ id, ...e });
+    return id;
   };
-  spec.networks.forEach((net, n) => {
-    const y = n * 12;
-    let x = 0;
-    const build = (e: Fbd): { id: number; param: string } => {
-      if (typeof e === "string") {
-        const v = ++id;
-        parts.push(`<inVariable localId="${v}"><position x="${x}" y="${y}" /><connectionPointOut><expression /></connectionPointOut><expression>${esc(e)}</expression></inVariable>`);
-        return { id: v, param: e };
-      }
-      const isFn = "fn" in e;
-      const ins: [string, { id: number; param: string }][] = isFn ? e.args.map((a, k) => [`In${k + 1}`, build(a)]) : Object.entries(e.inputs ?? {}).map(([k, v]) => [k, build(v)]);
-      const conns = ins.map(([k, s]) => [k, line(s.id, s.param)] as const);
-      const b = ++id;
-      x += 10;
-      // A function's or operator's result is the output with no name (checked on SP22).
-      const outs = isFn ? [""] : [...new Set([e.output ?? "Q", ...Object.keys(net.assign ?? {})])];
-      const op = isFn && OPERATORS.has(e.fn.toUpperCase());
-      const type = isFn ? (op ? e.fn.toUpperCase() : e.fn) : e.fb;
-      const kind = isFn ? (op ? "operator" : "function") : "functionblock";
-      const inst = isFn ? "" : ` instanceName="${esc(e.instance)}"`;
-      parts.push(
-        `<block localId="${b}" executionOrderId="${order++}" typeName="${esc(type)}"${inst}><position x="${x}" y="${y}" />` +
-          `<inputVariables>${conns.map(([k, c], i) => `<variable formalParameter="${esc(k)}"><connectionPointIn><relPosition x="0" y="${i}" /><connection refLocalId="${c}" /></connectionPointIn></variable>`).join("")}</inputVariables><inOutVariables />` +
-          `<outputVariables>${outs.map((o, i) => `<variable formalParameter="${esc(o)}"><connectionPointOut><relPosition x="0" y="${i}" /><expression /></connectionPointOut></variable>`).join("")}</outputVariables>${callType(kind)}</block>`,
-      );
-      return { id: b, param: isFn ? "" : (e.output ?? "Q") };
-    };
-    const out = build(net.expr);
-    const targets: [string, string][] = [];
-    if (net.to) targets.push([out.param, net.to]);
-    for (const [param, v] of Object.entries(net.assign ?? {})) targets.push([param, v]);
-    for (const [param, v] of targets) {
-      const c = line(out.id, param);
-      x += 10;
-      parts.push(`<outVariable localId="${++id}" executionOrderId="${order++}"><position x="${x}" y="${y}" /><connectionPointIn><connection refLocalId="${c}" /></connectionPointIn><expression>${esc(v)}</expression></outVariable>`);
+  /** Adds an expression's elements; returns where its value comes from. */
+  const build = (e: Fbd): { id: string; from: string } => {
+    if (typeof e === "string") {
+      const id = add({ input: e });
+      return { id, from: id };
     }
-  });
-  const body = `<ST><xhtml xmlns="http://www.w3.org/1999/xhtml" /></ST><addData><data name="http://www.3s-software.com/plcopenxml/cfc" handleUnknown="implementation"><CFC>${parts.join("\n")}</CFC></data></addData>`;
-  return wrap(name, pouType, body);
+    const ins = "fn" in e ? e.args.map((x, k) => [`In${k + 1}`, build(x)] as const) : Object.entries(e.inputs ?? {}).map(([pin, x]) => [pin, build(x)] as const);
+    const id = add("fn" in e ? { box: e.fn } : { box: e.fb, instance: e.instance });
+    for (const [pin, x] of ins) wires.push({ from: x.from, to: `${id}.${pin}` });
+    return { id, from: "fn" in e ? id : `${id}.${e.output ?? "Q"}` };
+  };
+  for (const net of spec.networks) {
+    const out = build(net.expr);
+    if (net.to) wires.push({ from: out.from, to: add({ output: net.to }) });
+    for (const [pin, v] of Object.entries(net.assign ?? {})) wires.push({ from: `${out.id}.${pin}`, to: add({ output: v }) });
+  }
+  return { elements, wires };
 }
 
 /** The steps format (one sequence, the last step jumps back) as a chart. */
@@ -451,8 +424,8 @@ export function registerGraphicalActions(reg: RegisterAction, ctx: AppContext, r
           const p = sfcProblems(a.sfc);
           if (p.length) throw new Error(p.join("\n"));
         }
-        const chart = a.cfc && "elements" in a.cfc ? planCfc(a.cfc) : undefined;
-        const xml = a.ladder ? ladderXml(a.name, pouType, a.ladder) : a.fbd ? fbdXml(a.name, pouType, a.fbd) : chart ? cfcChartXml(a.name, pouType, chart) : a.cfc ? cfcXml(a.name, pouType, a.cfc as z.infer<typeof fbdSchema>) : sfcXml(a.name, pouType, a.sfc!);
+        const chart = a.cfc ? planCfc("elements" in a.cfc ? a.cfc : networksToChart(a.cfc as z.infer<typeof fbdSchema>)) : undefined;
+        const xml = a.ladder ? ladderXml(a.name, pouType, a.ladder) : a.fbd ? fbdXml(a.name, pouType, a.fbd) : chart ? cfcChartXml(a.name, pouType, chart) : sfcXml(a.name, pouType, a.sfc!);
         let replaced = false;
         if (a.replace) {
           try {

@@ -9,6 +9,7 @@
 from __future__ import print_function
 
 import os
+import re
 
 import scriptengine as se
 
@@ -16,7 +17,8 @@ import mcp_ops
 from mcp_compat import to_text
 from mcp_ops import Ctx, OpError, _safe
 
-SIM = {"online": None, "device": None, "project": None, "was_dirty": False, "forced": set(), "cycles": 0}
+SIM = {"online": None, "device": None, "project": None, "was_dirty": False, "forced": set(), "cycles": 0,
+       "pause": 100, "monitored": set()}
 
 # Operations that change the project, or could save the simulation flag into it.
 LOCKED = (
@@ -25,8 +27,13 @@ LOCKED = (
     "libraries.add", "libraries.remove", "libraries.pin", "task.configure", "build",
 )
 
-# Between single cycles: the command returns before the cycle has run.
+# Between single cycles: the command returns before the cycle has run, and a second command
+# before that is lost. A cycle runs at the task's next interval, so the pause follows the slowest
+# cyclic task (SP21: with 20, 50, 200 and 500 ms tasks every cycle ran at a pause of the
+# interval; a fixed 100 ms ran 3 of 8 with a 500 ms task). CYCLE_PAUSE_MS is for tasks without one.
 CYCLE_PAUSE_MS = 100
+CYCLE_MARGIN_MS = 10
+MIN_CYCLE_PAUSE_MS = 30
 MAX_CYCLES = 1000
 # Long enough for CODESYS to refresh a value it monitors (see _read).
 READ_SETTLE_MS = 150
@@ -48,6 +55,36 @@ def _online():
 def _pause(ms):
     if not hasattr(se, "FAKE"):
         se.system.delay(ms)
+
+
+_TIME_MS = {"d": 86400000.0, "h": 3600000.0, "m": 60000.0, "s": 1000.0, "ms": 1.0, "us": 0.001, "ns": 0.000001}
+
+
+def _interval_ms(text, unit):
+    """A task's interval in ms: 't#20ms', 'T#1s500ms', or '20' with its unit. None if it isn't a plain time."""
+    s = (to_text(text) or "").strip().lower().replace("_", "").replace(u"\u00b5", "u")
+    s = re.sub(r"^(l?t|l?time)#", "", s)
+    if re.match(r"^\d+(\.\d+)?$", s):
+        s += (to_text(unit) or "").strip().lower().replace(u"\u00b5", "u") or "ms"
+    if not re.match(r"^(\d+(\.\d+)?(ms|us|ns|d|h|m|s))+$", s):
+        return None
+    return sum(float(n) * _TIME_MS[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)(ms|us|ns|d|h|m|s)", s))
+
+
+def _cycle_pause(c):
+    """How long to wait for one single cycle, from the application's tasks."""
+    pause = MIN_CYCLE_PAUSE_MS
+    tasks = mcp_ops._find_kind(c, c.app, "task")
+    for t in tasks:
+        cyclic = (to_text(_safe(lambda: t.kind_of_task)) or "").lower() == "cyclic"
+        ms = _interval_ms(_safe(lambda: t.interval), _safe(lambda: t.interval_unit)) if cyclic else None
+        pause = max(pause, CYCLE_PAUSE_MS if ms is None else int(ms + 0.999) + CYCLE_MARGIN_MS)
+    return pause if tasks else CYCLE_PAUSE_MS
+
+
+def _changed():
+    """Values may have changed other than by a cycle: the next read of each must let CODESYS refresh it."""
+    SIM["monitored"].clear()
 
 
 def _device_of(app):
@@ -73,13 +110,15 @@ def _status():
         "operation": to_text(online.operation_state),
         "forced": sorted(SIM["forced"]),
         "cycles": SIM["cycles"],
+        "cycle_ms": SIM["pause"],
     }
 
 
 def _release():
     """Take the device out of simulation mode and leave the project as it was."""
     device, proj, was_dirty = SIM["device"], SIM["project"], SIM["was_dirty"]
-    SIM.update({"online": None, "device": None, "project": None, "was_dirty": False, "forced": set(), "cycles": 0})
+    SIM.update({"online": None, "device": None, "project": None, "was_dirty": False, "forced": set(), "cycles": 0,
+                "pause": CYCLE_PAUSE_MS, "monitored": set()})
     if device is not None:
         device.set_simulation_mode(False)
     if proj is not None and not was_dirty:
@@ -121,6 +160,7 @@ def op_sim_start(args):
     SIM["was_dirty"] = bool(_safe(lambda: c.proj.dirty, False))
     SIM["project"] = c.proj
     SIM["device"] = _device_of(c.app)
+    SIM["pause"] = _safe(lambda: _cycle_pause(c), CYCLE_PAUSE_MS)
     try:
         SIM["device"].set_simulation_mode(True)
         _require_simulation()
@@ -171,6 +211,7 @@ def _run(online):
 def op_sim_control(args):
     online = _online()
     action = args["action"]
+    _changed()
     if action == "run":
         _run(online)
     elif action == "stop":
@@ -194,16 +235,21 @@ def op_sim_cycle(args):
     for _ in range(count):
         command.execute()
         SIM["cycles"] += 1
-        _pause(CYCLE_PAUSE_MS)
+        _pause(SIM["pause"])
     return _status()
 
 
 def _read(online, names):
-    """Current values and errors by name. CODESYS answers from its monitoring cache, so
-    the first read after a change can return the old value: read once, let it refresh, read again."""
-    _read_once(online, names)
-    _pause(READ_SETTLE_MS)
-    return _read_once(online, names)
+    """Current values and errors by name. CODESYS answers from its monitoring cache, so the
+    first read after a write or a force can return the old value: read once, let it refresh, read
+    again. Once a variable has been read, cycles and running keep it current: one read is enough
+    (SP21: after a write 2 of 10 first reads were current, after cycles 24 of 24)."""
+    if not SIM["monitored"].issuperset(names):
+        _read_once(online, names)
+        _pause(READ_SETTLE_MS)
+    values, errors = _read_once(online, names)
+    SIM["monitored"].update(values)
+    return values, errors
 
 
 def _read_once(online, names):
@@ -231,6 +277,7 @@ def _prepare(online, values):
     errors = _read_once(online, names)[1]
     if errors:
         raise OpError("unknown_variable", "; ".join("%s: %s" % (n, errors[n]) for n in sorted(errors)))
+    _changed()
     for name in names:
         online.set_prepared_value(name, to_text(values[name]))
 
@@ -252,6 +299,7 @@ def op_sim_force(args):
 
 def op_sim_unforce(args):
     online = _online()
+    _changed()
     names = args.get("names")
     if names:
         for name in names:

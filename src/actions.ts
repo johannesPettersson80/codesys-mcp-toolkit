@@ -120,8 +120,15 @@ const batchInput = z.object({
   continueOnError: z.boolean().optional().describe("Run the remaining steps after one fails (default false)"),
 });
 
+/** Saves a batch's consecutive edits once. Both return what to report, or undefined when nothing was waiting. */
+export interface BatchSaving {
+  /** Before each step: edits wait for one save; anything that isn't an edit or a read gets it first. */
+  before(action: string): Promise<{ text: string; isError: boolean } | undefined>;
+  flush(): Promise<{ text: string; isError: boolean } | undefined>;
+}
+
 /** Most of a session's time is the round trip between calls, not CODESYS: this saves those. */
-function batchAction(actions: Map<string, Action>): Action {
+function batchAction(actions: Map<string, Action>, saving?: BatchSaving): Action {
   return {
     description:
       "Run several actions in one call, in order, and get all their results back. Use this whenever you already know the next steps, for example several create_object or write_object calls and then compile, or a simulation step (codesys_sim_force, wait, codesys_sim_cycle, codesys_sim_read). Every step is checked first, and nothing runs if one is invalid. It stops at the first step that fails, unless continueOnError is true. A batch can't contain another batch.",
@@ -146,9 +153,21 @@ function batchAction(actions: Map<string, Action>): Action {
       }
       const out: string[] = [];
       let failed = false;
+      const report = (saved: { text: string; isError: boolean } | undefined) => {
+        if (saved) out.push(saved.text);
+        failed ||= !!saved?.isError;
+        return !saved?.isError;
+      };
       for (const [i, s] of steps.entries()) {
         if (steps.length > 1) reportProgress(`step ${i + 1}/${steps.length}: ${s.name}`);
-        const r = await s.action.run(s.args);
+        if (!report(await saving?.before(s.name)) && !continueOnError) {
+          out.push(`Stopped: the remaining ${steps.length - i} step(s) were not run.`);
+          break;
+        }
+        const r = await s.action.run(s.args).catch(async (e: unknown) => {
+          await saving?.flush();
+          throw e;
+        });
         out.push(`[${i + 1}/${steps.length}] ${s.name}${r.isError ? " FAILED" : ""}:\n${r.content.map((c) => (c.type === "text" ? c.text : "(an image: call this action on its own to see it)")).join("\n")}`);
         failed ||= !!r.isError;
         if (r.isError && !continueOnError) {
@@ -156,13 +175,14 @@ function batchAction(actions: Map<string, Action>): Action {
           break;
         }
       }
+      report(await saving?.flush());
       return reply(out.join("\n\n"), failed);
     },
   };
 }
 
-export function registerActionTool(server: McpServer, actions: Map<string, Action>, opts: { replyAfterMs?: number } = {}): void {
-  const all = new Map<string, Action>([["batch", batchAction(actions)], ...actions]);
+export function registerActionTool(server: McpServer, actions: Map<string, Action>, opts: { replyAfterMs?: number; saving?: BatchSaving } = {}): void {
+  const all = new Map<string, Action>([["batch", batchAction(actions, opts.saving)], ...actions]);
   const names = [...all.keys()];
   const replyAfterMs = opts.replyAfterMs ?? REPLY_AFTER_MS;
   /** The call that replied "still running" and hasn't handed over its result yet. */

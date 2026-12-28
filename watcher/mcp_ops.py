@@ -527,10 +527,27 @@ def op_objects_read(args):
     return {"objects": res}
 
 
+def _read_back(c, obj, args, res):
+    """With read_back, the object as it is now goes along in the result, so the server
+    needs no second request. Best effort: the change itself has been made."""
+    if args.get("read_back"):
+        node = _safe(lambda: _node(c, obj, chain_names(obj), 0, True))
+        if node is not None:
+            res["node"] = node
+    return res
+
+
 def op_object_write(args):
     c = Ctx()
     obj = c.resolve(args["path"])
     kind = kind_of(obj, c.app_guid)
+    # The server checked the declaration's header against what it last knew of the object.
+    # If the object is another one by now (changed in the CODESYS window), nothing is written.
+    known = args.get("expected")
+    if known:
+        now = {"kind": kind, "sub": subkind(kind, decl_of(obj)) or None, "name": name_of(obj)}
+        if any(now[k] != known.get(k) for k in now):
+            raise OpError("object_changed", "%s is now %s %s." % (args["path"], now["sub"] or kind, now["name"]))
     if "declaration" in args and args["declaration"] is not None:
         if not _safe(lambda: obj.has_textual_declaration, False):
             raise OpError("no_declaration", "%s (%s) has no textual declaration." % (args["path"], kind))
@@ -539,7 +556,7 @@ def op_object_write(args):
         if not _safe(lambda: obj.has_textual_implementation, False):
             raise OpError("not_st", "%s (%s) has no textual (ST) implementation; v2 edits ST only." % (args["path"], kind))
         obj.textual_implementation.replace(args["implementation"])
-    return {"path": c.path_of(obj), "kind": kind, "saved": c.save_if(args)}
+    return _read_back(c, obj, args, {"path": c.path_of(obj), "kind": kind, "saved": c.save_if(args)})
 
 
 def op_object_create(args):
@@ -590,7 +607,7 @@ def op_object_create(args):
         if not _safe(lambda: obj.has_textual_implementation, False):
             raise OpError("not_st", "Created %s has no textual implementation." % name)
         obj.textual_implementation.replace(args["implementation"])
-    return {"path": c.path_of(obj), "kind": kind_of(obj, c.app_guid), "saved": c.save_if(args)}
+    return _read_back(c, obj, args, {"path": c.path_of(obj), "kind": kind_of(obj, c.app_guid), "saved": c.save_if(args)})
 
 
 def op_object_delete(args):

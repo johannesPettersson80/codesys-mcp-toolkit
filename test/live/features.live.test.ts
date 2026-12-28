@@ -27,8 +27,14 @@ let canExport = false;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function call(name: string, args: Record<string, unknown> = {}) {
-  const r = (await client.callTool(viaCodesys(name, args), undefined, { timeout: LONG })) as { content: { type: string; text?: string }[]; isError?: boolean };
-  const text = r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  const send = async (n: string, a: Record<string, unknown>) => {
+    const r = (await client.callTool(viaCodesys(n, a), undefined, { timeout: LONG })) as { content: { type: string; text?: string }[]; isError?: boolean };
+    return { isError: r.isError, text: r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n") };
+  };
+  let r = await send(name, args);
+  // After about 50 s a call (the HMI export) replies that it carries on: wait for its result, as a client does.
+  while (/ is still running in CODESYS /.test(r.text)) r = await send("result", {});
+  const text = r.text;
   log.push(`> ${name} ${JSON.stringify(args).slice(0, 300)}\n${text.slice(0, 2000)}`);
   return { text, isError: !!r.isError };
 }
@@ -169,7 +175,10 @@ describe("live CODESYS: features beyond ST", () => {
     await ok("create_graphical", { name: "SFC_Branch", declaration: "PROGRAM SFC_Branch\nVAR\n    xGo, xBad : BOOL;\n    nA, nB : INT;\nEND_VAR", sfc: { chart } });
     await ok("create_graphical", { name: "CFC_Calc", declaration: "PROGRAM CFC_Calc\nVAR\n    nIn, nOut : INT;\nEND_VAR", cfc: { networks: [{ expr: { fn: "LIMIT", args: ["0", { fn: "ADD", args: ["nIn", "5"] }, "100"] }, to: "nOut" }] } });
     expect(await ok("read_objects", { paths: ["SFC_Branch"] })).toContain('"alternative":[[{"when":"xBad"}');
-    expect(await ok("read_objects", { paths: ["CFC_Calc"] })).toContain('"cfc":{"networks":[{"expr":{"fn":"LIMIT"');
+    const cfc = JSON.parse(/\{"cfc":.*\}/.exec(await ok("read_objects", { paths: ["CFC_Calc"] }))![0]).cfc as { elements: { id: string; box?: string; x: number; y: number }[]; wires: { from: string; to: string }[] };
+    expect(cfc.elements.filter((e) => e.box).map((e) => e.box)).toEqual(["ADD", "LIMIT"]);
+    expect(cfc.wires).toContainEqual({ from: "add1", to: "limit1.In2" });
+    expect(new Set(cfc.elements.map((e) => `${e.x},${e.y}`)).size, "elements on top of each other").toBe(cfc.elements.length);
     await ok("write_object", { path: "PLC_PRG", implementation: `${PRG.implementation}\nSFC_Branch();\nCFC_Calc();` });
     expect(await ok("compile")).toMatch(/0 error\(s\)/);
     await ok("codesys_sim_start", { run: false });

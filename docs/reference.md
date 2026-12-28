@@ -27,7 +27,7 @@ panel to one tool.
 | Action | What it does |
 | --- | --- |
 | `help` | Lists the actions and their arguments, or one action's. |
-| `batch` | Runs up to 50 actions in one call, in order. Much faster than separate calls: nearly all of a session's time is the round trip between calls. Every step is checked first; it stops at the first failure unless `continueOnError`. |
+| `batch` | Runs up to 50 actions in one call, in order. Much faster than separate calls: nearly all of a session's time is the round trip between calls. Every step is checked first; it stops at the first failure unless `continueOnError`. Consecutive edits are saved once, before the next step that isn't an edit or a read and at the end. |
 | `result` | Waits up to 50 s for a call that replied "still running" and returns its result. |
 | `wait` | Pauses up to 60 s, so a batch can let a simulation timer elapse. |
 | `codesys_status` | Connection state, CODESYS version, last project. Never waits on CODESYS. |
@@ -237,7 +237,7 @@ controller and nothing installed beyond CODESYS.
 | `codesys_sim_stop` | End the simulation, release forces, unlock the project |
 | `codesys_sim_status` | The application's state and what is forced |
 | `codesys_sim_control` | `run`, `stop`, `reset_warm` or `reset_cold` |
-| `codesys_sim_cycle` | Run exactly N task cycles (about 0.1 s each) |
+| `codesys_sim_cycle` | Run exactly N task cycles. Each takes about the slowest cyclic task's interval, at least 0.05 s |
 | `codesys_sim_read` | Read variables, e.g. `PLC_PRG.nCount` or `GVL_IO.xValve` |
 | `codesys_sim_write` | Write values once; the program may overwrite them next cycle. Values as ST (`'TRUE'`) or JSON (`true`, `5`) |
 | `codesys_sim_force` | Hold values until released |

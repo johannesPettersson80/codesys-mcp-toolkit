@@ -6,7 +6,7 @@ import * as z from "zod/v4";
 import type { ActionResult, RegisterAction } from "../actions.js";
 import { plcValue } from "../hmi/value.js";
 import type { AppContext } from "../tools.js";
-import { currentCodesysSim, stValue } from "./simulation.js";
+import { currentCodesysSim, cyclesTimeout, stValue } from "./simulation.js";
 
 // A number, or a number written as a string ('1.0'): DeepSeek wrote both in one test.
 const num = z.union([z.number(), z.string().trim().regex(/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/).transform(Number)]);
@@ -90,7 +90,7 @@ export function registerSimTestAction(reg: RegisterAction, ctx: AppContext, run:
             if (st.unforce?.length) await b.call("sim.unforce", { names: st.unforce });
             if (st.force) await b.call("sim.force", { values: st.force });
             if (st.write) await b.call("sim.write", { values: st.write });
-            if (st.cycles) await b.call("sim.cycle", { count: st.cycles }, { timeoutMs: Math.max(60_000, st.cycles * 1_000) });
+            if (st.cycles) await b.call("sim.cycle", { count: st.cycles }, { timeoutMs: cyclesTimeout(ctx, st.cycles) });
             if (st.waitMs) {
               await b.call("sim.control", { action: "run" });
               await new Promise((r) => setTimeout(r, st.waitMs));
